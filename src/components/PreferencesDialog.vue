@@ -1,0 +1,470 @@
+<script setup>
+import { ref } from 'vue'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
+
+const props = defineProps({
+  visible: { type: Boolean, default: false },
+  prefs: { type: Object, required: true }
+})
+
+const emit = defineEmits(['close', 'reset', 'clear-drafts', 'clear-history'])
+
+const sections = [
+  { key: 'general', label: '常规' },
+  { key: 'file', label: '文件' },
+  { key: 'editor', label: '编辑器' },
+  { key: 'image', label: '图像' },
+  { key: 'markdown', label: 'Markdown' },
+  { key: 'export', label: '导出' },
+  { key: 'appearance', label: '外观' },
+  { key: 'general-advanced', label: '通用' }
+]
+
+const active = ref('file')
+
+const startupOptions = [
+  { value: 'open-restore', label: '打开并恢复' },
+  { value: 'open-blank', label: '打开空白窗口' }
+]
+const fileTypeOptions = [
+  { value: 'Markdown (.md)', label: 'Markdown (.md)' },
+  { value: 'Markdown (.markdown)', label: 'Markdown (.markdown)' },
+  { value: 'Text (.txt)', label: 'Text (.txt)' }
+]
+const insertOptions = [
+  { value: 'open-typora', label: 'Typora 中打开' },
+  { value: 'copy-path', label: '复制文件路径' },
+  { value: 'write-file', label: '写入文件' }
+]
+const dropOptions = [
+  { value: 'write-file', label: '写入文件' },
+  { value: 'open-typora', label: 'Typora 中打开' },
+  { value: 'ignore', label: '忽略' }
+]
+const imageInsertOptions = [
+  { value: 'copy-to-path', label: '复制到指定路径' },
+  { value: 'no-copy', label: '不复制，使用原路径' }
+]
+const uploadServiceOptions = [
+  { value: 'none', label: '无' }
+]
+// 帮助提示（对应截图中的 ? 图标）
+const imageHints = {
+  relative: '生成的图片链接使用相对于当前文档的路径，便于文档整体迁移。',
+  slash: '在相对路径前添加 /，使其相对于仓库或站点根目录解析。',
+  escape: '自动把图片 URL 中的空格、中文等特殊字符转义为百分号编码。'
+}
+
+async function chooseImageFolder() {
+  try {
+    const picked = await openDialog({ directory: true, multiple: false })
+    if (picked) props.prefs.imagePath = picked
+  } catch (_) {
+    // 浏览器预览模式无法选择文件夹，忽略
+  }
+}
+
+function choose(section) {
+  active.value = section
+}
+</script>
+
+<template>
+  <div v-if="visible" class="pref-overlay" @click.self="emit('close')">
+    <div class="pref-dialog">
+      <div class="pref-head">
+        <span class="pref-title">偏好设置</span>
+        <button class="pref-close" title="关闭" @click="emit('close')">×</button>
+      </div>
+
+      <div class="pref-body">
+        <nav class="pref-nav">
+          <button
+            v-for="s in sections"
+            :key="s.key"
+            :class="{ active: active === s.key }"
+            @click="choose(s.key)"
+          >{{ s.label }}</button>
+        </nav>
+
+        <div class="pref-content">
+          <!-- 文件页（完整还原截图） -->
+          <section v-if="active === 'file'" class="pref-section">
+            <h2>文件</h2>
+
+            <div class="pref-row">
+              <label class="pref-label">启动桌面</label>
+              <div class="pref-control">
+                <select v-model="prefs.startupDesktop">
+                  <option v-for="o in startupOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <label class="pref-label">大纲</label>
+              <div class="pref-control">
+                <label class="pref-check">
+                  <input type="checkbox" v-model="prefs.outlineCollapsible" />
+                  <span>允许折叠标题并展示相应的大纲视图</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <label class="pref-label">默认文件类型 / 扩展名</label>
+              <div class="pref-control">
+                <select v-model="prefs.defaultFileType">
+                  <option v-for="o in fileTypeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <h3>保存 &amp; 恢复</h3>
+              <div class="pref-row indent">
+                <div class="pref-control full">
+                  <label class="pref-check">
+                    <input type="checkbox" v-model="prefs.autoSave" />
+                    <span>自动保存</span>
+                  </label>
+                  <label class="pref-check">
+                    <input type="checkbox" v-model="prefs.autoSaveOnSwitch" />
+                    <span>切换文件时自动保存对上个文件的更改</span>
+                  </label>
+                  <button class="pref-btn" @click="emit('clear-drafts')">清空未保存的草稿</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <h3>最近使用的目录</h3>
+              <div class="pref-row indent">
+                <div class="pref-control full">
+                  <label class="pref-check">
+                    <input type="checkbox" v-model="prefs.rememberHistory" />
+                    <span>记住历史文件和文件夹</span>
+                  </label>
+                  <button class="pref-btn" @click="emit('clear-history')">清除历史文件记录</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group">
+              <h3>当插入文件/文件夹类型 - Typora 窗口</h3>
+              <div class="pref-row indent">
+                <label class="pref-label">当插入文件时</label>
+                <div class="pref-control">
+                  <select v-model="prefs.insertFileAction">
+                    <option v-for="o in insertOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                </div>
+              </div>
+              <div class="pref-row indent">
+                <label class="pref-label">当插入 Markdown 文件时</label>
+                <div class="pref-control">
+                  <select v-model="prefs.insertMdAction">
+                    <option v-for="o in insertOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                </div>
+              </div>
+              <div class="pref-row indent">
+                <label class="pref-label">当拖入其他类型的文件</label>
+                <div class="pref-control">
+                  <select v-model="prefs.dropFileAction">
+                    <option v-for="o in dropOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 常规 -->
+          <section v-else-if="active === 'general'" class="pref-section">
+            <h2>常规</h2>
+            <div class="pref-row">
+              <label class="pref-label">启动桌面</label>
+              <div class="pref-control">
+                <select v-model="prefs.startupDesktop">
+                  <option v-for="o in startupOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                </select>
+              </div>
+            </div>
+            <p class="pref-hint">设置你的启动方式与常规编辑习惯。</p>
+          </section>
+
+          <!-- 编辑器 -->
+          <section v-else-if="active === 'editor'" class="pref-section">
+            <h2>编辑器</h2>
+            <div class="pref-row">
+              <label class="pref-label">显示行号</label>
+              <div class="pref-control">
+                <label class="pref-check"><input type="checkbox" v-model="prefs.showLineNumbers" /><span>在源码模式下显示行号</span></label>
+              </div>
+            </div>
+            <div class="pref-row">
+              <label class="pref-label">拼写检查</label>
+              <div class="pref-control">
+                <label class="pref-check"><input type="checkbox" v-model="prefs.spellCheck" /><span>启用拼写检查</span></label>
+              </div>
+            </div>
+          </section>
+
+          <!-- 图像 -->
+          <section v-else-if="active === 'image'" class="pref-section">
+            <h2>图像</h2>
+
+            <div class="pref-group image-group">
+              <h3>
+                插入图片时...
+                <a class="pref-more" href="javascript:void(0)" title="了解更多关于图片插入">了解更多...</a>
+              </h3>
+              <div class="pref-row">
+                <div class="pref-control full">
+                  <select v-model="prefs.imageInsertAction" class="image-action-select">
+                    <option v-for="o in imageInsertOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                  <div class="image-path-row">
+                    <input
+                      v-model="prefs.imagePath"
+                      class="image-path-input"
+                      type="text"
+                      placeholder="/image"
+                      :disabled="prefs.imageInsertAction !== 'copy-to-path'"
+                    />
+                    <button class="pref-icon-btn" title="选择文件夹" @click="chooseImageFolder">📁</button>
+                    <button class="pref-icon-btn" title="刷新" @click="chooseImageFolder">⟳</button>
+                  </div>
+                  <p class="pref-hint inline">请输入相对路径（以 '/' 或 '.' 开头）或绝对路径。（其中 '${filename}' 表示当前文件名）</p>
+                  <div class="pref-checks">
+                    <label class="pref-check">
+                      <input type="checkbox" v-model="prefs.imageApplyLocal" />
+                      <span>对本地位置的图片应用上述规则</span>
+                    </label>
+                    <label class="pref-check">
+                      <input type="checkbox" v-model="prefs.imageApplyRemote" />
+                      <span>对网络位置的图片应用上述规则</span>
+                    </label>
+                    <label class="pref-check">
+                      <input type="checkbox" v-model="prefs.imageYamlUpload" />
+                      <span>允许根据 YAML 设置自动上传图片</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group image-group">
+              <h3>
+                图片语法偏好
+                <a class="pref-more" href="javascript:void(0)" title="了解更多关于图片语法">了解更多...</a>
+              </h3>
+              <div class="pref-checks with-help">
+                <div class="pref-check-line">
+                  <label class="pref-check"><input type="checkbox" v-model="prefs.imagePreferRelative" /><span>优先使用相对路径</span></label>
+                  <span class="pref-help" :title="imageHints.relative">?</span>
+                </div>
+                <div class="pref-check-line">
+                  <label class="pref-check"><input type="checkbox" v-model="prefs.imagePrefixSlash" /><span>为相对路径添加 /</span></label>
+                  <span class="pref-help" :title="imageHints.slash">?</span>
+                </div>
+                <div class="pref-check-line">
+                  <label class="pref-check"><input type="checkbox" v-model="prefs.imageEscapeUrl" /><span>插入时自动转义图片 URL</span></label>
+                  <span class="pref-help" :title="imageHints.escape">?</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="pref-group image-group">
+              <h3>
+                上传服务设定
+                <a class="pref-more" href="javascript:void(0)" title="了解更多关于图片上传">了解更多...</a>
+              </h3>
+              <div class="pref-row">
+                <label class="pref-label">上传服务</label>
+                <div class="pref-control">
+                  <select v-model="prefs.imageUploadService">
+                    <option v-for="o in uploadServiceOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 其他占位分类 -->
+          <section v-else class="pref-section">
+            <h2>{{ sections.find(s => s.key === active)?.label }}</h2>
+            <p class="pref-hint">此分类的设置项即将推出。</p>
+          </section>
+
+          <div class="pref-footer">
+            <button class="pref-btn subtle" @click="emit('reset')">恢复默认设置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.pref-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pref-dialog {
+  width: 900px;
+  max-width: 94vw;
+  height: 620px;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.pref-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.pref-title { font-size: 14px; font-weight: 600; }
+.pref-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 20px;
+  cursor: pointer;
+  line-height: 1;
+}
+.pref-close:hover { color: var(--text); }
+
+.pref-body { flex: 1; display: flex; min-height: 0; }
+.pref-nav {
+  width: 150px;
+  flex-shrink: 0;
+  background: var(--bg-soft);
+  border-right: 1px solid var(--border);
+  padding: 12px 0;
+  overflow-y: auto;
+}
+.pref-nav button {
+  display: block;
+  width: calc(100% - 20px);
+  margin: 2px 10px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.pref-nav button:hover { background: var(--accent-soft); }
+.pref-nav button.active { background: var(--accent); color: #fff; }
+
+.pref-content { flex: 1; padding: 24px 36px; overflow-y: auto; }
+.pref-section h2 { margin: 0 0 24px; font-size: 20px; font-weight: 600; }
+.pref-group { margin-top: 28px; }
+.pref-group h3 { margin: 0 0 14px; font-size: 13px; font-weight: 600; color: var(--text); }
+
+.pref-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 16px;
+  font-size: 13px;
+}
+.pref-row.indent { margin-bottom: 12px; }
+.pref-label { width: 180px; flex-shrink: 0; color: var(--text); }
+.pref-control { flex: 1; display: flex; align-items: center; gap: 8px; }
+.pref-control.full { flex-direction: column; align-items: flex-start; gap: 10px; }
+
+.pref-control select {
+  min-width: 220px;
+  max-width: 320px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.pref-control select:focus { border-color: var(--accent); }
+
+.pref-check { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: var(--text); }
+.pref-check input { accent-color: var(--accent); cursor: pointer; }
+
+.pref-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.pref-btn:hover { border-color: var(--accent); color: var(--accent); }
+.pref-btn.subtle { background: transparent; }
+
+.pref-hint { margin-top: 20px; font-size: 13px; color: var(--text-soft); }
+.pref-hint.inline { margin: 0; font-size: 12px; color: var(--text-soft); line-height: 1.6; }
+.pref-footer { margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--border); }
+
+/* 图像页 */
+.image-group h3 { display: flex; align-items: center; gap: 12px; }
+.pref-more { font-size: 12px; font-weight: 400; color: var(--accent); text-decoration: underline; cursor: pointer; }
+.image-action-select { margin-bottom: 10px; }
+.image-path-row { display: flex; align-items: center; gap: 6px; width: 100%; max-width: 460px; margin-bottom: 8px; }
+.image-path-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.image-path-input:focus { border-color: var(--accent); }
+.image-path-input:disabled { opacity: 0.55; cursor: not-allowed; }
+.pref-icon-btn {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+.pref-icon-btn:hover { border-color: var(--accent); }
+.pref-checks { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 12px; }
+.pref-checks.with-help { margin-top: 0; }
+.pref-check-line { display: flex; align-items: center; gap: 12px; }
+.pref-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--text-soft);
+  border-radius: 50%;
+  font-size: 11px;
+  color: var(--text-soft);
+  cursor: help;
+}
+</style>

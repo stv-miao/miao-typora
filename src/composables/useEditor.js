@@ -1,0 +1,1211 @@
+import { ref, computed, watch, nextTick } from 'vue'
+import { invoke, convertFileSrc } from '@tauri-apps/api/core'
+import { open, save } from '@tauri-apps/plugin-dialog'
+import { ElMessage } from 'element-plus'
+import {
+  parseBlocks, serializeBlocks, detectBlockType, makeBlock,
+  toEditableText, fromEditableText, parseCodeSource, setImageResolver,
+  visibleOffsetToSource, renderDocumentHtml
+} from './useBlocks.js'
+import { usePreferences } from './usePreferences.js'
+
+const DRAFT_KEY = 'miao-typora:draft'
+const THEME_KEY = 'miao-typora:theme'
+const RECENT_KEY = 'miao-typora:recent-files'
+const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
+
+export const WELCOME_MD = ''
+
+export function useEditor() {
+  const { prefs } = usePreferences()
+
+  function loadRecent() {
+    try {
+      return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
+    } catch (_) {
+      return []
+    }
+  }
+
+  // 启动行为跟随偏好：选择「打开空白窗口」时不恢复上次草稿
+  const initialContent = prefs.startupDesktop === 'open-blank'
+    ? WELCOME_MD
+    : (localStorage.getItem(DRAFT_KEY) ?? WELCOME_MD)
+  const content = ref(initialContent)
+  const blocks = ref(parseBlocks(content.value))
+  const activeIndex = ref(-1)
+  const pendingCaret = ref('end')
+  const currentPath = ref('')
+  const folderPath = ref('')
+  const files = ref([])
+
+  // 图片地址解析：网络/data 地址原样返回；本地相对路径基于当前文档目录解析为绝对路径，
+  // 再通过 Tauri asset 协议转换成 webview 可加载的 URL。
+  function resolveImageUrl(src) {
+    let url = String(src || '').trim()
+    if (!url) return url
+    if (/^(https?:|data:|asset:|http:\/\/asset\.localhost)/i.test(url)) return url
+    // markdown-it 会把 Markdown 路径里的反斜杠编码成 %5C，而 Typora 兼容 Windows
+    // 反斜杠相对路径。这里先把编码还原，再按本地路径统一处理。
+    if (/%5C/i.test(url)) {
+      try {
+        url = decodeURIComponent(url)
+      } catch (_) {
+        url = url.replace(/%5C/gi, '\\')
+      }
+    }
+    let local = url.replace(/^file:\/\//i, '')
+    const isAbsolute = /^[A-Za-z]:[\\/]/.test(local) || local.startsWith('/') || local.startsWith('\\\\')
+    if (!isAbsolute) {
+      const docDir = currentPath.value
+        ? currentPath.value.replace(/[\\/][^\\/]+$/, '')
+        : folderPath.value
+      if (!docDir) return url
+      const clean = local.replace(/^(\.\/)+/, '').replace(/[\\/]+/g, '/')
+      local = joinPath(docDir, clean)
+    }
+    try {
+      return convertFileSrc(local)
+    } catch (_) {
+      return url
+    }
+  }
+  setImageResolver(resolveImageUrl)
+  const recentFiles = ref(loadRecent())
+  const isDirty = ref(false)
+  const loading = ref(false)
+  const theme = ref(localStorage.getItem(THEME_KEY) ?? 'light')
+  const sidebarVisible = ref(true)
+  const sidebarMode = ref('outline')
+  const cursor = ref({ line: 1, column: 1 })
+  const searchQuery = ref('')
+
+  const history = ref([content.value])
+  const historyIndex = ref(0)
+  let historyTimer = null
+
+  const focusMode = ref(false)
+  const typewriterMode = ref(false)
+  const findQuery = ref('')
+  const replaceQuery = ref('')
+  const findPanelVisible = ref(false)
+  const currentMatchIndex = ref(-1)
+  // 查找/替换定位后递增，由视图层监听并把命中位置滚动到视口中央。
+  // 同时带上命中处的光标信息，便于长代码块按具体行定位，而不是只滚到整块顶部。
+  const findScrollTick = ref(0)
+  const findScrollTarget = ref(null)
+  const helpVisible = ref(false)
+  const helpTab = ref('shortcuts')
+
+  const currentName = computed(() => currentPath.value.split(/[\\/]/).pop() || '未命名文档')
+
+  // 查找用文本要与编辑器里 textarea 的内容一致：代码块 source 带 ``` 围栏，需取正文。
+  function findTextFor(block) {
+    if (block.type === 'code') return parseCodeSource(block.source).code
+    return toEditableText(block)
+  }
+
+  // 替换后写回 source：代码块要保留原来的围栏首行与结尾围栏。
+  function writeFindText(block, text) {
+    if (block.type !== 'code') return fromEditableText(block, text)
+    const lines = (block.source || '').split('\n')
+    const first = lines[0] || '```'
+    const fence = parseCodeSource(block.source).fence
+    const last = lines[lines.length - 1]
+    const closed = lines.length > 1 && last.trimStart().startsWith(fence[0])
+    return [first, text, ...(closed ? [last] : [])].join('\n')
+  }
+
+  // 按「可编辑文本」统计匹配（与编辑器里的光标偏移一致），逐处记录块索引与起止位置，
+  // 这样同一块里的多处匹配也能被逐个定位。
+  const findMatches = computed(() => {
+    const query = findQuery.value.trim().toLowerCase()
+    if (!query) return []
+    const matches = []
+    blocks.value.forEach((block, index) => {
+      const text = findTextFor(block).toLowerCase()
+      let from = 0
+      let pos
+      while ((pos = text.indexOf(query, from)) !== -1) {
+        matches.push({ index, start: pos, end: pos + query.length })
+        from = pos + query.length
+      }
+    })
+    return matches
+  })
+  const matchCount = computed(() => findMatches.value.length)
+
+  // 查询串一变，之前的匹配序号就失效，下一次「下一个」从第一处开始。
+  watch(findQuery, () => { currentMatchIndex.value = -1 })
+
+  const headings = computed(() =>
+    blocks.value
+      .map((block, index) => ({ block, index }))
+      .filter(({ block }) => block.type === 'heading')
+      .map(({ block, index }) => {
+        const match = block.source.match(/^(#{1,6})\s+(.+)$/)
+        return {
+          level: match ? match[1].length : 1,
+          text: match ? match[2].replace(/\s+#+\s*$/, '').trim() : block.source,
+          index
+        }
+      })
+  )
+
+  const filteredFiles = computed(() => {
+    const q = searchQuery.value.trim().toLowerCase()
+    if (!q) return files.value
+    return files.value.filter((file) => file.relativePath.toLowerCase().includes(q))
+  })
+
+  const wordCount = computed(() => {
+    const text = content.value
+    const chinese = (text.match(/[\u3400-\u9fff]/g) || []).length
+    const words = (text.match(/[A-Za-z0-9_'-]+/g) || []).length
+    return chinese + words
+  })
+
+  const lineCount = computed(() => content.value.split('\n').length)
+
+  function syncContent() {
+    content.value = serializeBlocks(blocks.value)
+    pushHistory()
+  }
+
+  function clearHistoryTimer() {
+    if (historyTimer) {
+      clearTimeout(historyTimer)
+      historyTimer = null
+    }
+  }
+
+  function commitSnapshot(text) {
+    if (history.value[historyIndex.value] === text) return
+    history.value = history.value.slice(0, historyIndex.value + 1)
+    history.value.push(text)
+    if (history.value.length > 100) history.value.shift()
+    historyIndex.value = history.value.length - 1
+  }
+
+  // 连续输入用 debounce 合并快照；撤销/重做前必须先把待提交的快照落地，
+  // 否则「全部替换」这类批量操作的最终状态还没入栈，撤销会回退到更早（甚至空文档）。
+  function pushHistory() {
+    const snapshot = content.value
+    if (history.value[historyIndex.value] === snapshot) {
+      clearHistoryTimer()
+      return
+    }
+    clearHistoryTimer()
+    historyTimer = setTimeout(() => {
+      historyTimer = null
+      commitSnapshot(snapshot)
+    }, 300)
+  }
+
+  function flushHistory() {
+    if (!historyTimer) return
+    clearHistoryTimer()
+    commitSnapshot(content.value)
+  }
+
+  // 打开/新建/清空文档时，历史栈必须以该文档的初始内容重建，
+  // 否则 history[0] 会停留在启动时的空草稿，撤销一次就回到空白。
+  function resetHistory(text) {
+    clearHistoryTimer()
+    history.value = [text]
+    historyIndex.value = 0
+  }
+
+  function applySnapshot(text) {
+    clearHistoryTimer()
+    loading.value = true
+    content.value = text
+    blocks.value = parseBlocks(text)
+    activeIndex.value = -1
+    localStorage.setItem(DRAFT_KEY, text)
+    isDirty.value = true
+    nextTick(() => {
+      loading.value = false
+    })
+  }
+
+  function undo() {
+    flushHistory()
+    if (historyIndex.value <= 0) return
+    historyIndex.value--
+    applySnapshot(history.value[historyIndex.value])
+  }
+
+  function redo() {
+    flushHistory()
+    if (historyIndex.value >= history.value.length - 1) return
+    historyIndex.value++
+    applySnapshot(history.value[historyIndex.value])
+  }
+
+  function setBlocksFromContent() {
+    blocks.value = parseBlocks(content.value)
+    activeIndex.value = -1
+  }
+
+  watch(content, () => {
+    if (loading.value) return
+    isDirty.value = true
+    localStorage.setItem(DRAFT_KEY, content.value)
+  })
+
+  watch(
+    theme,
+    (value) => {
+      document.documentElement.classList.toggle('dark', value === 'dark')
+      localStorage.setItem(THEME_KEY, value)
+    },
+    { immediate: true }
+  )
+
+  function notify(text, type = 'info') {
+    ElMessage({ message: text, type, duration: 2200 })
+  }
+
+  function requireTauri() {
+    if (!isTauri) {
+      notify('浏览器预览模式：文件操作请在桌面应用中使用', 'warning')
+      return false
+    }
+    return true
+  }
+
+  async function loadPath(path) {
+    if (!requireTauri()) return
+    try {
+      const text = await invoke('read_file', { path })
+      loading.value = true
+      content.value = text
+      currentPath.value = path
+      setBlocksFromContent()
+      resetHistory(text)
+      isDirty.value = false
+      // 记住历史文件（受偏好控制）
+      if (prefs.rememberHistory) {
+        const next = [path, ...recentFiles.value.filter((p) => p !== path)].slice(0, 30)
+        recentFiles.value = next
+        localStorage.setItem(RECENT_KEY, JSON.stringify(next))
+      }
+      // 关键：watch(content) 是异步的，必须等它执行完再放开 loading，
+      // 否则 watch 执行时 loading 已是 false，会把刚加载的文件误判为「已修改」
+      nextTick(() => { loading.value = false })
+    } catch (error) {
+      notify(String(error), 'error')
+      loading.value = false
+    }
+  }
+
+  async function openFile() {
+    if (!requireTauri()) return
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: 'Markdown', extensions: ['md', 'markdown', 'txt'] }]
+    })
+    if (!selected) return
+    // 当前窗口还没有内容时，直接在当前窗口打开（不新开窗口）
+    if (!content.value.trim()) {
+      await loadPath(selected)
+      return
+    }
+    // 当前窗口已有内容：在新窗口打开该文件，保持当前窗口不变
+    try {
+      const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow')
+      const url = new URL(window.location.href)
+      url.searchParams.set('file', selected)
+      const name = selected.split(/[\\/]/).pop() || 'miaoTypora'
+      const label = `file-${Date.now()}`
+      const win = new WebviewWindow(label, {
+        url: url.toString(),
+        title: name,
+        width: 1280,
+        height: 800,
+        minWidth: 900,
+        minHeight: 600
+      })
+      win.once('tauri://error', (e) => {
+        notify(`打开窗口失败: ${e.payload || '未知错误'}`, 'error')
+      })
+    } catch (error) {
+      notify(`打开窗口失败: ${error}`, 'error')
+    }
+  }
+
+  async function openFolder() {
+    if (!requireTauri()) return
+    const selected = await open({ directory: true, multiple: false })
+    if (!selected) return
+    folderPath.value = selected
+    await refreshFolder()
+  }
+
+  async function refreshFolder() {
+    if (!folderPath.value || !requireTauri()) return
+    try {
+      files.value = await invoke('list_markdown_files', {
+        dir: folderPath.value,
+        recursive: true
+      })
+    } catch (error) {
+      notify(String(error), 'error')
+    }
+  }
+
+  async function saveFile(saveAs = false) {
+    if (!requireTauri()) return false
+    try {
+      let path = currentPath.value
+      if (!path || saveAs) {
+        const picked = await save({
+          defaultPath: currentName.value === '未命名文档' ? 'untitled.md' : currentName.value,
+          filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }]
+        })
+        if (!picked) return false
+        path = picked
+      }
+      await invoke('write_file', { path, content: content.value })
+      currentPath.value = path
+      isDirty.value = false
+      notify('保存成功', 'success')
+      await refreshFolder()
+      return true
+    } catch (error) {
+      notify(String(error), 'error')
+      return false
+    }
+  }
+
+  // 导出用的样式：内联到 HTML 中，不依赖编辑器自身的 CSS 变量，
+  // 保证导出文件脱离应用也能正确显示，并针对打印做分页优化。
+  const EXPORT_CSS = `
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body {
+  max-width: 860px;
+  margin: 40px auto;
+  padding: 0 24px;
+  color: #2f3440;
+  background: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-size: 16px;
+  line-height: 1.75;
+}
+h1, h2, h3, h4, h5, h6 { margin: 1.8em 0 0.7em; font-weight: 650; line-height: 1.35; }
+h1 { font-size: 1.9em; padding-bottom: 0.3em; border-bottom: 1px solid #e4e7ed; }
+h2 { font-size: 1.5em; padding-bottom: 0.25em; border-bottom: 1px solid #e4e7ed; }
+h3 { font-size: 1.25em; }
+h4 { font-size: 1.1em; }
+h5, h6 { font-size: 1em; }
+p { margin: 0 0 1em; }
+a { color: #4c7dff; text-decoration: none; }
+blockquote {
+  margin: 0 0 1em;
+  padding: 0.4em 1em;
+  border-left: 3px solid #4c7dff;
+  background: rgba(76, 125, 255, 0.08);
+  color: #5c6370;
+  border-radius: 0 5px 5px 0;
+}
+blockquote p:last-child { margin-bottom: 0; }
+ul, ol { margin: 0 0 1em; padding-left: 1.8em; }
+li { margin: 0.2em 0; }
+li > p { margin-bottom: 0.3em; }
+code {
+  padding: 0.15em 0.4em;
+  border-radius: 4px;
+  background: #f5f6f8;
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 0.88em;
+}
+pre {
+  margin: 0 0 1em;
+  padding: 14px 16px;
+  border: 1px solid #e4e7ed;
+  border-radius: 7px;
+  background: #f5f6f8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.6;
+}
+pre code { display: block; padding: 0; background: transparent; font-size: inherit; }
+table { width: 100%; margin: 0 0 1em; border-collapse: collapse; table-layout: fixed; font-size: 0.94em; }
+th, td { padding: 7px 12px; border: 1px solid #e4e7ed; text-align: left; }
+th { background: #f7f8fa; font-weight: 600; }
+tr:nth-child(even) td { background: #f7f8fa; }
+img { max-width: 100%; border-radius: 5px; }
+hr { height: 1px; margin: 2em 0; border: 0; background: #e4e7ed; }
+input[type='checkbox'] { margin-right: 5px; }
+.hljs-comment, .hljs-quote { color: #1a9c5b; font-weight: 600; }
+.hljs-keyword, .hljs-literal, .hljs-type { color: #e0163d; }
+.hljs-string, .hljs-regexp, .hljs-addition { color: #0a58d6; font-weight: 500; }
+.hljs-number, .hljs-symbol, .hljs-bullet, .hljs-meta { color: #a626a4; }
+.hljs-title, .hljs-section, .hljs-name { color: #8250df; font-weight: 600; }
+.hljs-attr, .hljs-variable, .hljs-template-variable { color: #c24e00; }
+.hljs-built_in, .hljs-class .hljs-title { color: #d1242f; }
+.hljs-selector-tag, .hljs-selector-class, .hljs-selector-id { color: #0a8f3c; }
+.hljs-attribute { color: #0a58d6; }
+.hljs-attr-value { color: #8250df; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+@media print {
+  body { max-width: none; margin: 0; padding: 0; font-size: 12pt; }
+  h1, h2, h3, h4, h5, h6, pre, blockquote, table, img { break-inside: avoid; }
+  a { color: inherit; }
+}
+`
+
+  // 把导出样式限定到离屏容器内，避免截图时污染编辑器自身样式。
+  // body/:root 映射到容器自身，其余选择器加容器前缀；@media print 在屏幕截图中不生效，去掉。
+  function scopeExportCss(css, scope) {
+    return css
+      .replace(/@media print\s*\{[\s\S]*?\n\}/g, '')
+      .replace(/(^|})\s*([^{}@]+?)\s*\{/g, (full, prev, selectors) => {
+        const parts = selectors.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => {
+            if (s === 'body' || s === ':root') return scope
+            if (s === '*') return `${scope} *`
+            if (s.startsWith('*')) return s
+            return `${scope} ${s}`
+          })
+        return `${prev}\n${parts.join(', ')} {`
+      })
+  }
+
+  function escapeHtml(text) {
+    return String(text || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+  }
+
+  // 生成自包含的 HTML 文档（含样式），用于导出与打印
+  function buildDocumentHtml() {
+    const title = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>${escapeHtml(title)}</title>
+<style>${EXPORT_CSS}</style>
+</head>
+<body>
+<article class="markdown-body">
+${renderDocumentHtml(content.value)}
+</article>
+</body>
+</html>`
+  }
+
+  async function exportHtml() {
+    if (!requireTauri()) return false
+    try {
+      const base = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
+      const picked = await save({
+        defaultPath: `${base}.html`,
+        filters: [{ name: 'HTML', extensions: ['html', 'htm'] }]
+      })
+      if (!picked) return false
+      await invoke('write_file', { path: picked, content: buildDocumentHtml() })
+      notify('导出 HTML 成功', 'success')
+      return true
+    } catch (error) {
+      notify(String(error), 'error')
+      return false
+    }
+  }
+
+  // 导出 PDF：把文档渲染为位图后按 A4 分页写入真正的 .pdf 文件，
+  // 通过保存对话框由用户指定位置，无需经过系统打印对话框。
+  async function exportPdf() {
+    if (!requireTauri()) return false
+    try {
+      const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
+        import('html2canvas'),
+        import('jspdf')
+      ])
+      notify('正在生成 PDF…', 'info')
+
+      // 在主文档中创建离屏容器承载内容。html2canvas 对同源主 DOM 的截图兼容性
+      // 远好于 iframe（iframe 常因 srcdoc/canvas 跨域导致整页空白）。
+      const root = document.createElement('div')
+      root.id = 'miao-export-root'
+      root.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;padding:40px 24px;background:#fff;color:#2f3440;'
+      const style = document.createElement('style')
+      style.textContent = scopeExportCss(EXPORT_CSS, '#miao-export-root')
+      root.appendChild(style)
+      const article = document.createElement('article')
+      article.className = 'markdown-body'
+      article.innerHTML = renderDocumentHtml(content.value)
+      root.appendChild(article)
+      document.body.appendChild(root)
+      try {
+        // 等待图片（含 asset 协议的本地图片）加载完成，避免截到空白图。
+        const images = Array.from(root.querySelectorAll('img'))
+        await Promise.all(images.map((img) => img.complete
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+            img.onload = resolve
+            img.onerror = resolve
+            setTimeout(resolve, 3000)
+          })))
+        await new Promise((resolve) => setTimeout(resolve, 100))
+
+        const canvas = await html2canvas(root, {
+          backgroundColor: '#ffffff',
+          scale: 2,
+          useCORS: true,
+          logging: false,
+          windowWidth: 794,
+          width: root.scrollWidth,
+          height: root.scrollHeight
+        })
+
+        const pdf = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' })
+        const pageW = pdf.internal.pageSize.getWidth()
+        const pageH = pdf.internal.pageSize.getHeight()
+        const margin = 36
+        const contentW = pageW - margin * 2
+        const contentH = pageH - margin * 2
+        const scale = contentW / canvas.width
+        const sliceH = Math.max(1, Math.floor(contentH / scale))
+
+        let y = 0
+        let first = true
+        while (y < canvas.height) {
+          const h = Math.min(sliceH, canvas.height - y)
+          const slice = document.createElement('canvas')
+          slice.width = canvas.width
+          slice.height = h
+          const ctx = slice.getContext('2d')
+          ctx.fillStyle = '#ffffff'
+          ctx.fillRect(0, 0, slice.width, slice.height)
+          ctx.drawImage(canvas, 0, y, canvas.width, h, 0, 0, canvas.width, h)
+          if (!first) pdf.addPage()
+          first = false
+          pdf.addImage(slice.toDataURL('image/jpeg', 0.92), 'JPEG', margin, margin, contentW, h * scale)
+          y += h
+        }
+
+        const bytes = pdf.output('arraybuffer')
+        const base = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
+        const picked = await save({
+          defaultPath: `${base}.pdf`,
+          filters: [{ name: 'PDF', extensions: ['pdf'] }]
+        })
+        if (!picked) return false
+        await invoke('write_binary_file', {
+          path: picked,
+          data: Array.from(new Uint8Array(bytes))
+        })
+        notify('导出 PDF 成功', 'success')
+        return true
+      } finally {
+        root.remove()
+      }
+    } catch (error) {
+      notify(String(error), 'error')
+      return false
+    }
+  }
+
+  // 清除未保存的草稿
+  function clearDrafts() {
+    localStorage.removeItem(DRAFT_KEY)
+    content.value = WELCOME_MD
+    setBlocksFromContent()
+    resetHistory(WELCOME_MD)
+    currentPath.value = ''
+    isDirty.value = false
+    notify('已清空未保存的草稿', 'success')
+  }
+
+  // 清除历史文件记录
+  function clearHistory() {
+    recentFiles.value = []
+    folderPath.value = ''
+    files.value = []
+    try { localStorage.removeItem(RECENT_KEY) } catch (_) { /* 忽略 */ }
+    notify('已清除历史文件记录', 'success')
+  }
+
+  // 自动保存：内容变脏后延时写入当前文件（仅有明确路径时，避免弹出保存对话框）
+  let autoSaveTimer = null
+  watch([isDirty, () => prefs.autoSave], ([dirty, enabled]) => {
+    if (!dirty || !enabled || !currentPath.value) return
+    clearTimeout(autoSaveTimer)
+    autoSaveTimer = setTimeout(() => {
+      if (isDirty.value && currentPath.value && prefs.autoSave) {
+        invoke('write_file', { path: currentPath.value, content: content.value })
+          .then(() => { isDirty.value = false })
+          .catch(() => { /* 静默失败，避免打断写作 */ })
+      }
+    }, 1500)
+  })
+
+  function newFile() {
+    const text = '# 未命名文档\n\n'
+    content.value = text
+    setBlocksFromContent()
+    resetHistory(text)
+    currentPath.value = ''
+    isDirty.value = false
+    // 激活第一行，让 BlockEditor 的 active watch 自动聚焦，无需再点一下
+    activateBlock(0, 'end')
+    notify('已新建文档')
+  }
+
+  function updateBlockSource({ index, source }) {
+    const block = blocks.value[index]
+    if (!block) return
+    block.source = source
+    if (block.type === 'paragraph') {
+      const detected = detectBlockType(source)
+      if (detected !== 'paragraph') block.type = detected
+    }
+    syncContent()
+  }
+
+  function updateCaret(payload) {
+    cursor.value = payload
+  }
+
+  function activateBlock(index, caret = 'end') {
+    activeIndex.value = index
+    pendingCaret.value = caret
+  }
+
+  function deactivateBlock(index) {
+    setTimeout(() => {
+      const active = document.activeElement
+      const isEditable =
+        active &&
+        (active.tagName === 'TEXTAREA' || active.isContentEditable) &&
+        !!active.closest('.block.active')
+      if (!isEditable && activeIndex.value === index) activeIndex.value = -1
+    }, 0)
+  }
+
+  function insertBlockAfter(index) {
+    blocks.value.splice(index + 1, 0, makeBlock('paragraph', ''))
+    syncContent()
+    activateBlock(index + 1, 'start')
+  }
+
+  function insertBlockWithSource(index, source) {
+    blocks.value.splice(index, 0, makeBlock(detectBlockType(source), source))
+    syncContent()
+    activateBlock(index, 'end')
+  }
+
+  function setBlockContent(index, source, type) {
+    const block = blocks.value[index]
+    if (!block) return
+    block.source = source
+    if (type) block.type = type
+    syncContent()
+    activateBlock(index, 'end')
+  }
+
+  // 把一个块拆成多个块（列表末行退出、一级项转普通文本等）
+  // parts: [{ type, source }, ...]，activateOffset 指定激活哪个新块
+  function splitBlock({ index, parts, activateOffset = 0 }) {
+    if (!blocks.value[index] || !parts?.length) return
+    const newBlocks = parts.map((p) => makeBlock(p.type, p.source))
+    blocks.value.splice(index, 1, ...newBlocks)
+    syncContent()
+    activateBlock(index + activateOffset, 'end')
+  }
+
+  // 删除跨块选区：items 形如 [{ index, start, end, whole? }]，start/end 为「可见文本」偏移，
+  // null 表示延伸到块首/块尾。从后往前处理，避免前面的块删除后索引错位。
+  // 首尾块做局部删除，中间块整块移除；复杂块（代码/表格/列表/图片/分隔线）整块移除。
+  function deleteBlockRanges(items) {
+    if (!items?.length) return
+    const sorted = [...items].sort((a, b) => b.index - a.index)
+    for (const item of sorted) {
+      const block = blocks.value[item.index]
+      if (!block) continue
+      const complex = block.type === 'code' || block.type === 'table' || block.type === 'list' ||
+        block.type === 'image' || block.type === 'hr'
+      if (item.whole || complex) {
+        blocks.value.splice(item.index, 1)
+        continue
+      }
+      const editable = toEditableText(block)
+      const start = visibleOffsetToSource(editable, item.start ?? 0)
+      const end = visibleOffsetToSource(editable, item.end ?? editable.length)
+      if (start === 0 && end >= editable.length) {
+        blocks.value.splice(item.index, 1)
+        continue
+      }
+      const next = editable.slice(0, start) + editable.slice(end)
+      updateBlockSource({ index: item.index, source: fromEditableText(block, next) })
+    }
+    if (!blocks.value.length) {
+      blocks.value.push(makeBlock('paragraph', ''))
+    }
+    syncContent()
+    const focusIndex = Math.max(0, Math.min(sorted[sorted.length - 1].index, blocks.value.length - 1))
+    activateBlock(focusIndex, 'start')
+  }
+
+  function backspaceEmpty(index) {
+    if (blocks.value.length <= 1) return
+    const previous = blocks.value[index - 1]
+    blocks.value.splice(index, 1)
+    syncContent()
+    activateBlock(previous ? index - 1 : 0, previous ? 'end' : 'start')
+  }
+
+  function moveFocus({ index, delta }) {
+    const target = index + delta
+    if (target < 0 || target >= blocks.value.length) return
+    activateBlock(target, delta > 0 ? 'start' : 'end')
+  }
+
+  function escapeBlock() {
+    activeIndex.value = -1
+  }
+
+  function toggleTheme() {
+    theme.value = theme.value === 'light' ? 'dark' : 'light'
+  }
+
+  function setTheme(value) {
+    theme.value = value
+  }
+
+  function toggleFocusMode() {
+    focusMode.value = !focusMode.value
+  }
+
+  function toggleTypewriter() {
+    typewriterMode.value = !typewriterMode.value
+  }
+
+  function openFind(withReplace = false) {
+    findPanelVisible.value = true
+    if (withReplace) {
+      nextTick(() => {
+        const inputs = document.querySelectorAll('.find-panel input')
+        inputs[1]?.focus()
+      })
+    }
+  }
+
+  function closeFind() {
+    findPanelVisible.value = false
+  }
+
+  // 把一处匹配转换成编辑器可识别的光标对象：textarea 用选区范围高亮命中文字，
+  // 列表用行号 + 行内偏移定位到对应的 contenteditable 行。
+  function caretFromMatch(match) {
+    const text = findTextFor(blocks.value[match.index])
+    const before = text.slice(0, match.start)
+    return {
+      selectionStart: match.start,
+      selectionEnd: match.end,
+      line: before.split('\n').length - 1,
+      offset: before.length - before.lastIndexOf('\n') - 1
+    }
+  }
+
+  function findNext() {
+    const matches = findMatches.value
+    if (!matches.length) {
+      notify(findQuery.value.trim() ? '未找到匹配' : '请输入查找内容', 'warning')
+      return
+    }
+    currentMatchIndex.value = (currentMatchIndex.value + 1) % matches.length
+    const match = matches[currentMatchIndex.value]
+    findScrollTarget.value = caretFromMatch(match)
+    activateBlock(match.index, findScrollTarget.value)
+    findScrollTick.value++
+  }
+
+  function findPrev() {
+    const matches = findMatches.value
+    if (!matches.length) {
+      notify(findQuery.value.trim() ? '未找到匹配' : '请输入查找内容', 'warning')
+      return
+    }
+    // 尚未定位过时从最后一处开始往回找，与「下一个」首次落到第一处对称
+    const base = currentMatchIndex.value < 0 ? 0 : currentMatchIndex.value
+    currentMatchIndex.value = (base - 1 + matches.length) % matches.length
+    const match = matches[currentMatchIndex.value]
+    findScrollTarget.value = caretFromMatch(match)
+    activateBlock(match.index, findScrollTarget.value)
+    findScrollTick.value++
+  }
+
+  function currentSource() {
+    if (activeIndex.value < 0) return ''
+    return blocks.value[activeIndex.value]?.source || ''
+  }
+
+  function replaceCurrent() {
+    const query = findQuery.value.trim()
+    if (!query) { notify('请输入查找内容', 'warning'); return }
+    let matches = findMatches.value
+    if (!matches.length) { notify('未找到匹配', 'warning'); return }
+
+    // 优先替换「上一个/下一个」定位到的当前匹配；未定位过（刚输入查询，
+    // 或光标离开编辑器导致 activeIndex 被清空）时回退到第一处，避免误报。
+    let mi = currentMatchIndex.value
+    if (mi < 0 || !matches[mi]) mi = 0
+    const match = matches[mi]
+    const block = blocks.value[match.index]
+    const editable = findTextFor(block)
+    const next = writeFindText(
+      block,
+      editable.slice(0, match.start) + replaceQuery.value + editable.slice(match.end)
+    )
+    updateBlockSource({ index: match.index, source: next })
+
+    // 替换后重新计算匹配，自动跳到下一处（查找串若被替换文本包含也能继续命中）。
+    matches = findMatches.value
+    if (!matches.length) {
+      currentMatchIndex.value = -1
+      notify('已替换 1 处', 'success')
+      return
+    }
+    const replacedEnd = match.start + replaceQuery.value.length
+    let nextIdx = matches.findIndex((m) => m.index === match.index && m.start >= replacedEnd)
+    if (nextIdx < 0) nextIdx = matches.findIndex((m) => m.index > match.index)
+    if (nextIdx < 0) nextIdx = 0
+    currentMatchIndex.value = nextIdx
+    const nextMatch = matches[nextIdx]
+    findScrollTarget.value = caretFromMatch(nextMatch)
+    activateBlock(nextMatch.index, findScrollTarget.value)
+    findScrollTick.value++
+    notify('已替换 1 处', 'success')
+  }
+
+  function replaceAll() {
+    const query = findQuery.value.trim()
+    if (!query) { notify('请输入查找内容', 'warning'); return }
+    const matches = findMatches.value
+    if (!matches.length) { notify('未找到匹配', 'warning'); return }
+
+    // 逐块基于可编辑文本替换，保证与「N 处匹配」完全一致，且不破坏标题/列表前缀。
+    const byBlock = new Map()
+    matches.forEach((match) => {
+      if (!byBlock.has(match.index)) byBlock.set(match.index, [])
+      byBlock.get(match.index).push(match)
+    })
+    byBlock.forEach((items, index) => {
+      const block = blocks.value[index]
+      const editable = findTextFor(block)
+      let next = ''
+      let cursor = 0
+      items.forEach((match) => {
+        next += editable.slice(cursor, match.start) + replaceQuery.value
+        cursor = match.end
+      })
+      next += editable.slice(cursor)
+      updateBlockSource({ index, source: writeFindText(block, next) })
+    })
+    currentMatchIndex.value = -1
+    notify(`已替换 ${matches.length} 处`, 'success')
+  }
+
+  function selectedText(textarea) {
+    if (!textarea || activeIndex.value < 0) return ''
+    const block = blocks.value[activeIndex.value]
+    if (!block) return ''
+    if (block.type === 'code' || block.type === 'table') {
+      return textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)
+    }
+    return toEditableText(block).slice(textarea.selectionStart, textarea.selectionEnd)
+  }
+
+  function applyToSelection(textarea, text) {
+    if (!textarea || activeIndex.value < 0) return
+    const block = blocks.value[activeIndex.value]
+    if (!block) return
+    const start = textarea.selectionStart
+    const end = textarea.selectionEnd
+    if (block.type === 'code' || block.type === 'table') {
+      updateBlockSource({
+        index: activeIndex.value,
+        source: textarea.value.slice(0, start) + text + textarea.value.slice(end)
+      })
+    } else {
+      const editable = toEditableText(block)
+      updateBlockSource({
+        index: activeIndex.value,
+        source: fromEditableText(block, editable.slice(0, start) + text + editable.slice(end))
+      })
+    }
+    nextTick(() => {
+      textarea.focus()
+      const position = start + text.length
+      textarea.setSelectionRange(position, position)
+    })
+  }
+
+  async function copyText(textarea) {
+    const text = selectedText(textarea)
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch (_) {
+      notify('复制失败：剪贴板不可用', 'warning')
+    }
+  }
+
+  async function cutText(textarea) {
+    const text = selectedText(textarea)
+    if (!text) return
+    await copyText(textarea)
+    applyToSelection(textarea, '')
+  }
+
+  async function pasteText(textarea) {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) applyToSelection(textarea, text)
+    } catch (_) {
+      notify('粘贴失败：剪贴板不可用', 'warning')
+    }
+  }
+
+  function selectAllText(textarea) {
+    if (!textarea) return
+    textarea.focus()
+    textarea.select()
+  }
+
+  function clearInlineFormat(textarea) {
+    const text = selectedText(textarea)
+    if (!text) return
+    applyToSelection(textarea, text.replace(/(\*\*|__|\*|_|`|~~|<\/?u>)/g, ''))
+  }
+
+  function setBlockFormat(cmd) {
+    let index = activeIndex.value
+    if (index < 0) index = Math.max(0, blocks.value.length - 1)
+    const block = blocks.value[index]
+    if (!block) return
+
+    const headingLevels = {
+      'heading-1': 1, 'heading-2': 2, 'heading-3': 3,
+      'heading-4': 4, 'heading-5': 5, 'heading-6': 6
+    }
+    const prefixes = { ul: '- ', ol: '1. ', task: '- [ ] ', quote: '> ' }
+    const isFormatCmd = headingLevels[cmd] || cmd === 'paragraph' || prefixes[cmd]
+    if (isFormatCmd) {
+      // 逐行去掉已有块前缀（保留缩进层级），再按目标格式重新加前缀。
+      // 任务列表前缀必须排在普通列表前，否则 '- [ ] a' 会残留 '[ ] '。
+      const lines = (block.source || '').split('\n').map((line) => {
+        const indent = (line.match(/^\s*/) || [''])[0]
+        const text = line.slice(indent.length).replace(
+          /^(?:#{1,6}\s+|[-*+]\s+\[[ x]\]\s+|>\s+|[-*+]\s+|\d+\.\s+)/,
+          ''
+        )
+        return { indent, text }
+      })
+      let next
+      if (headingLevels[cmd]) {
+        const hashes = '#'.repeat(headingLevels[cmd])
+        next = lines.map((ln, i) => `${ln.indent}${i === 0 ? hashes + ' ' : ''}${ln.text}`).join('\n')
+      } else if (cmd === 'paragraph') {
+        next = lines.map((ln) => `${ln.indent}${ln.text}`).join('\n')
+      } else if (cmd === 'ol') {
+        next = lines.map((ln, i) => `${ln.indent}${i + 1}. ${ln.text}`).join('\n')
+      } else {
+        next = lines.map((ln) => `${ln.indent}${prefixes[cmd]}${ln.text}`).join('\n')
+      }
+      const type = headingLevels[cmd] ? 'heading' : cmd === 'paragraph' ? 'paragraph' : detectBlockType(next)
+      setBlockContent(index, next, type)
+      return
+    }
+    const templates = {
+      'code-block': '```js\n// 代码\n```',
+      table: '| 列1 | 列2 |\n| --- | --- |\n| 内容 | 内容 |',
+      hr: '---'
+    }
+    if (templates[cmd]) insertBlockWithSource(index + 1, templates[cmd])
+  }
+
+  // 把路径规范为当前系统风格的绝对路径片段（仅做字符串处理，不依赖 Node path）
+  function joinPath(base, rel) {
+    if (!base) return rel
+    const sep = base.includes('\\') ? '\\' : '/'
+    return base.replace(/[\\/]+$/, '') + sep + String(rel).replace(/^[\\/]+/, '')
+  }
+  function escapeUrl(url) {
+    // 只对空格和中文等非 ASCII 字符转义，保留已有的 URL 结构
+    return url.replace(/[^\x20-\x7E]/g, (ch) => encodeURIComponent(ch)).replace(/ /g, '%20')
+  }
+
+  /**
+   * 插入图片：按偏好把本地图片复制到指定目录，并生成 Markdown 图片语法。
+   * 返回要插入到编辑器的纯文本 `![alt](url)`，由调用方决定插入位置。
+   */
+  async function insertImage() {
+    if (!requireTauri()) return null
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }]
+      })
+      if (!picked) return null
+
+      const alt = String(picked).split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || '图片'
+      let url = String(picked)
+
+      // 本地图片 + 复制到指定路径
+      if (prefs.imageApplyLocal && prefs.imageInsertAction === 'copy-to-path') {
+        const docDir = currentPath.value
+          ? currentPath.value.replace(/[\\/][^\\/]+$/, '')
+          : folderPath.value
+        if (docDir) {
+          // ${filename} 替换为当前文档名（不含扩展名）
+          const docName = currentName.value.replace(/\.[^.]+$/, '')
+          const rawPath = String(prefs.imagePath || '/image').replace(/\$\{filename\}/g, docName)
+          const isAbsolute = /^[A-Za-z]:[\\/]/.test(rawPath) || rawPath.startsWith('/') || rawPath.startsWith('\\\\')
+          // Typora 中以 / 或 . 开头表示相对当前文档目录
+          const relativePart = rawPath.replace(/^(\.?[\\/])+/, '')
+          const targetDir = isAbsolute && !rawPath.startsWith('.') ? rawPath : joinPath(docDir, relativePart)
+          const fileName = String(picked).split(/[\\/]/).pop()
+          const finalName = await invoke('copy_image_file', {
+            source: String(picked),
+            targetDir,
+            filename: fileName
+          })
+          if (isAbsolute && !rawPath.startsWith('.')) {
+            // 绝对路径：Markdown 里用 file 风格正斜杠，渲染时由 resolveImageUrl 处理
+            url = rawPath.replace(/\\/g, '/').replace(/\/+$/, '') + '/' + finalName
+          } else {
+            // 相对当前文档目录：统一正斜杠并以 ./ 开头
+            url = './' + relativePart.replace(/\\/g, '/').replace(/^\.?\/+/, '') + '/' + finalName
+          }
+        } else {
+          notify('当前文档尚未保存，图片复制已跳过（使用原路径）', 'warning')
+        }
+      }
+
+      if (prefs.imagePreferRelative && currentPath.value) {
+        // 尽量生成相对当前文档的路径
+        const docDir = currentPath.value.replace(/[\\/][^\\/]+$/, '')
+        if (url.startsWith(docDir)) url = url.slice(docDir.length).replace(/^[\\/]/, '')
+      }
+      if (prefs.imagePrefixSlash && !url.startsWith('/')) url = '/' + url
+      if (prefs.imageEscapeUrl) url = escapeUrl(url)
+
+      return `![${alt}](${url})`
+    } catch (error) {
+      notify(String(error), 'error')
+      return null
+    }
+  }
+
+  function adjustHeading(delta) {
+    const index = activeIndex.value
+    if (index < 0) return
+    const block = blocks.value[index]
+    const match = block.source.match(/^(#{1,6})(\s+)(.*)$/)
+    if (!match) {
+      notify('当前块不是标题', 'warning')
+      return
+    }
+    const level = Math.min(6, Math.max(1, match[1].length + delta))
+    setBlockContent(index, `${'#'.repeat(level)}${match[2]}${match[3]}`, 'heading')
+  }
+
+  function showHelp(tab = 'shortcuts') {
+    helpTab.value = tab
+    helpVisible.value = true
+  }
+
+  return {
+    content,
+    blocks,
+    activeIndex,
+    pendingCaret,
+    currentPath,
+    currentName,
+    folderPath,
+    files,
+    filteredFiles,
+    isDirty,
+    theme,
+    sidebarVisible,
+    sidebarMode,
+    headings,
+    wordCount,
+    lineCount,
+    cursor,
+    searchQuery,
+    openFile,
+    openFolder,
+    loadPath,
+    saveFile,
+    exportHtml,
+    exportPdf,
+    newFile,
+    refreshFolder,
+    recentFiles,
+    clearDrafts,
+    clearHistory,
+    updateBlockSource,
+    updateCaret,
+    activateBlock,
+    deactivateBlock,
+    insertBlockAfter,
+    insertBlockWithSource,
+    setBlockContent,
+    splitBlock,
+    deleteBlockRanges,
+    backspaceEmpty,
+    moveFocus,
+    escapeBlock,
+    setBlocksFromContent,
+    toggleTheme,
+    setTheme,
+    history,
+    historyIndex,
+    undo,
+    redo,
+    focusMode,
+    typewriterMode,
+    toggleFocusMode,
+    toggleTypewriter,
+    findQuery,
+    replaceQuery,
+    findPanelVisible,
+    matchCount,
+    currentMatchIndex,
+    findScrollTick,
+    findScrollTarget,
+    helpVisible,
+    helpTab,
+    openFind,
+    closeFind,
+    findNext,
+    findPrev,
+    replaceCurrent,
+    replaceAll,
+    copyText,
+    cutText,
+    pasteText,
+    selectAllText,
+    clearInlineFormat,
+    setBlockFormat,
+    insertImage,
+    adjustHeading,
+    showHelp,
+    notify
+  }
+}
