@@ -33,9 +33,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "OUT=%~dp0dist-build"
+set "OUT=%~dp0release-build"
 set "SRC_EXE=%~dp0src-tauri\target\release\miaoTypora.exe"
-set "SETUP_EXE=%~dp0src-tauri\target\release\bundle\nsis\miaoTypora_0.1.0_x64-setup.exe"
+set "SETUP_EXE=%~dp0src-tauri\target\release\bundle\nsis\miaoTypora_1.0.0_x64-setup.exe"
 
 if not exist "%SRC_EXE%" (
     echo [ERROR] Release exe not found: %SRC_EXE%
@@ -66,7 +66,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-powershell -NoProfile -Command "Compress-Archive -Path '%PORTABLE_DIR%\miaoTypora.exe' -DestinationPath '%OUT%\miaoTypora_0.1.0_x64-portable.zip' -Force"
+powershell -NoProfile -Command "Compress-Archive -Path '%PORTABLE_DIR%\miaoTypora.exe' -DestinationPath '%OUT%\miaoTypora_1.0.0_x64-portable.zip' -Force"
 if errorlevel 1 (
     echo [ERROR] Failed to create portable zip.
     pause
@@ -78,8 +78,8 @@ echo.
 echo ============================================================
 echo [DONE] Packages ready:
 echo.
-echo   Installer : %OUT%\miaoTypora_0.1.0_x64-setup.exe
-echo   Portable  : %OUT%\miaoTypora_0.1.0_x64-portable.zip
+echo   Installer : %OUT%\miaoTypora_1.0.0_x64-setup.exe
+echo   Portable  : %OUT%\miaoTypora_1.0.0_x64-portable.zip
 echo.
 echo   Portable usage: unzip the file and run miaoTypora.exe directly.
 echo ============================================================
