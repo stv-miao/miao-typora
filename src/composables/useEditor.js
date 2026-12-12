@@ -823,10 +823,6 @@ ${renderDocumentHtml(content.value)}
     activeIndex.value = -1
   }
 
-  function toggleTheme() {
-    theme.value = theme.value === 'light' ? 'dark' : 'light'
-  }
-
   function setTheme(value) {
     theme.value = value
   }
@@ -1233,7 +1229,6 @@ ${renderDocumentHtml(content.value)}
     moveFocus,
     escapeBlock,
     setBlocksFromContent,
-    toggleTheme,
     setTheme,
     history,
     historyIndex,
