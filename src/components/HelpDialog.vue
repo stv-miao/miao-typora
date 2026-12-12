@@ -1,4 +1,10 @@
 <script setup>
+/**
+ * 帮助弹窗：两个 Tab —— 快捷键速查表与「关于」页。
+ * 数据（groups / features）全部静态声明，组件本身无状态逻辑。
+ * 关于页里的版本号由 scripts/sync-version.mjs 在构建时自动同步 package.json 的版本，
+ * 手动改版本时不要直接编辑这里。
+ */
 defineProps({
   visible: { type: Boolean, default: false },
   tab: { type: String, default: 'shortcuts' }

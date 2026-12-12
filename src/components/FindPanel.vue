@@ -1,4 +1,9 @@
 <script setup>
+/**
+ * 查找/替换浮层面板。纯受控组件：查询串、匹配数、当前匹配序号全部由父级传入，
+ * 自身只负责输入框与按钮，并通过事件把操作交回 useEditor。
+ * 打开时自动聚焦查找框，Enter=下一个 / Shift+Enter=上一个 / Esc=关闭。
+ */
 import { ref, watch, nextTick } from 'vue'
 import { ArrowUpBold, ArrowDownBold } from '@element-plus/icons-vue'
 

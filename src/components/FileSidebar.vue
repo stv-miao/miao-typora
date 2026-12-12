@@ -1,4 +1,11 @@
 <script setup>
+/**
+ * 左侧边栏：两个 Tab —— 文件树与文档大纲。
+ * 大纲部分把扁平的 headings 按 level 构建成树，再按 collapsed 集合展开成可见节点，
+ * 并支持「折叠全部/展开全部」。当当前标题被折叠的祖先隐藏时，高亮会自动上移到
+ * 最近一个仍可见的祖先（visibleActiveIndex），避免高亮消失。
+ * 本组件纯展示 + 转发事件，文件加载与标题跳转都由父组件 useEditor 处理。
+ */
 import { ref, computed } from 'vue'
 
 const props = defineProps({

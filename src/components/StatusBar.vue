@@ -1,4 +1,8 @@
 <script setup>
+/**
+ * 底部状态栏（纯展示）：左侧显示保存状态与当前路径，
+ * 右侧显示光标行列、总行数/字数、当前块序号。所有数据由父级传入，无内部逻辑。
+ */
 defineProps({
   wordCount: { type: Number, default: 0 },
   lineCount: { type: Number, default: 0 },

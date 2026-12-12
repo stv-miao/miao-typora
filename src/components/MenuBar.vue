@@ -1,4 +1,11 @@
 <script setup>
+/**
+ * 顶部菜单栏（文件/编辑/段落/格式/视图/主题/帮助）。
+ * 菜单结构由 menus 数组声明式描述，模板只负责渲染；每个菜单项只发一个 cmd 字符串，
+ * 具体行为由 App.handleCommand 统一分发，因此这里没有任何业务逻辑。
+ * mousedown.prevent 是关键：防止点击菜单项时 textarea 先失焦、导致选区丢失，
+ * 否则「加粗选中文字」这类操作会拿不到选区。
+ */
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 
 defineProps({

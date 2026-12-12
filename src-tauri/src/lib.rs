@@ -1,7 +1,18 @@
+//! Tauri 后端：为前端提供本地文件系统能力。
+//!
+//! 前端（Vue）运行在 WebView 沙箱中，无法直接读写磁盘，所有文件操作都通过
+//! `invoke('命令名', 参数)` 调用这里用 #[tauri::command] 暴露的函数。
+//! 这些命令在 run() 的 generate_handler! 里统一注册。
+//!
+//! 错误约定：所有命令返回 Result<T, String>，Err 里放可直接展示给用户的中文信息，
+//! 前端收到后由 notify() 弹出提示。
+
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 文件树里的一条记录。
+/// serialize 时用 camelCase，因为前端 JS 按 relativePath / isDir 读取。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
@@ -11,10 +22,12 @@ pub struct FileEntry {
     pub is_dir: bool,
 }
 
+/// 递归列出 Markdown 文件时需要跳过的目录（依赖/构建产物/编辑器元数据）。
 const IGNORED_DIRS: [&str; 8] = [
     ".git", "node_modules", "target", "dist", ".vscode", ".idea", ".cache", "vendor",
 ];
 
+/// 读取文本文件（Markdown 正文）。空路径直接拒绝，避免误读目录。
 #[tauri::command]
 fn read_file(path: &str) -> Result<String, String> {
     if path.trim().is_empty() {
@@ -23,6 +36,7 @@ fn read_file(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("读取文件失败: {}", e))
 }
 
+/// 写入文本文件。若父目录不存在会先递归创建，方便保存到尚不存在的图片/输出目录。
 #[tauri::command]
 fn write_file(path: &str, content: &str) -> Result<(), String> {
     if path.trim().is_empty() {
@@ -48,6 +62,8 @@ fn write_binary_file(path: &str, data: Vec<u8>) -> Result<(), String> {
     fs::write(target, data).map_err(|e| format!("保存文件失败: {}", e))
 }
 
+/// 列出目录里的 Markdown 文件（.md / .markdown，大小写不敏感）。
+/// recursive=None 时默认递归；结果按相对路径小写排序，前端直接按顺序渲染文件树。
 #[tauri::command]
 fn list_markdown_files(dir: &str, recursive: Option<bool>) -> Result<Vec<FileEntry>, String> {
     let root = PathBuf::from(dir);
@@ -61,6 +77,9 @@ fn list_markdown_files(dir: &str, recursive: Option<bool>) -> Result<Vec<FileEnt
     Ok(entries)
 }
 
+/// collect_files 的内部递归实现。
+/// 用 depth>8 做深度上限，防止误选到超深目录时递归过久；
+/// 跳过以 "." 开头的条目与 IGNORED_DIRS，避免把 .git/node_modules 下的 md 全捞出来。
 fn collect_files(
     root: &Path,
     current: &Path,
@@ -141,6 +160,8 @@ fn copy_image_file(source: &str, target_dir: &str, filename: &str) -> Result<Str
     Ok(final_name)
 }
 
+/// Tauri 应用入口：注册插件与全部 command，生成上下文并运行事件循环。
+/// opener 插件用于「在系统默认程序打开链接/文件」，dialog 插件用于文件/文件夹选择框。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

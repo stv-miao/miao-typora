@@ -1,4 +1,10 @@
 <script setup>
+/**
+ * Typora 风格右键菜单：宫格展示行内格式 + 列表展示插入项。
+ * 位置在 computed 里做「贴边翻转」，避免菜单在窗口边缘溢出。
+ * 外部点击 / Esc / 页面滚动都会关闭菜单；菜单项的 mousedown.prevent 同样是为了
+ * 保住 textarea 选区，让「右键加粗选中文字」可用。
+ */
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 
 const props = defineProps({

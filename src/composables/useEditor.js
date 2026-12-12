@@ -1,3 +1,18 @@
+/**
+ * 编辑器状态中枢 —— 整个应用最核心的 composable。
+ *
+ * useEditor() 在 App.vue 中只调用一次，返回的所有 ref / 函数被解构后分发给各子组件，
+ * 因此这里持有全部共享状态：文档内容、块数组、光标/选区、文件与文件夹、历史栈、
+ * 查找替换、主题与各种模式开关。职责可归为五组：
+ *   1. 文档 I/O：openFile / loadPath / saveFile / newFile / 草稿与历史记录；
+ *   2. 块操作：updateBlockSource / insertBlockAfter / splitBlock / deleteBlockRanges 等；
+ *   3. 撤销重做：基于内容快照的 history 栈 + 300ms debounce 合并连续输入；
+ *   4. 查找替换：在「可编辑文本」坐标系上计算匹配，逐块写回，不破坏 Markdown 前缀；
+ *   5. 导入导出：自包含 HTML、html2canvas + jsPDF 分页导出 PDF、图片落地。
+ *
+ * 有一个贯穿全文件的概念：isTauri 判断当前是否运行在桌面壳里。浏览器预览模式下
+ * 所有文件操作通过 requireTauri() 提示后短路，方便用 Vite 直接调试 UI。
+ */
 import { ref, computed, watch, nextTick } from 'vue'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
@@ -9,9 +24,12 @@ import {
 } from './useBlocks.js'
 import { usePreferences } from './usePreferences.js'
 
+// localStorage 键名：统一 miao-typora 前缀，避免与其他本地应用冲突
 const DRAFT_KEY = 'miao-typora:draft'
 const THEME_KEY = 'miao-typora:theme'
 const RECENT_KEY = 'miao-typora:recent-files'
+// 桌面环境检测：Tauri 2 会在 window 上注入 __TAURI_INTERNALS__，
+// 浏览器直接 `vite dev` 打开时该字段不存在，用于降级UI提示
 const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
 
 export const WELCOME_MD = ''
@@ -19,6 +37,7 @@ export const WELCOME_MD = ''
 export function useEditor() {
   const { prefs } = usePreferences()
 
+  /** 读取最近文件列表；损坏数据回退空数组，避免污染「打开最近」菜单 */
   function loadRecent() {
     try {
       return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
@@ -138,6 +157,8 @@ export function useEditor() {
   // 查询串一变，之前的匹配序号就失效，下一次「下一个」从第一处开始。
   watch(findQuery, () => { currentMatchIndex.value = -1 })
 
+  // 大纲数据：只取 heading 块，正则拆出级别与文字，并去掉标题尾部的闭合并列 (#)。
+  // 块索引 index 会作为跳转标识传给侧栏，点击后由视图层 activateBlock 定位。
   const headings = computed(() =>
     blocks.value
       .map((block, index) => ({ block, index }))
@@ -158,6 +179,8 @@ export function useEditor() {
     return files.value.filter((file) => file.relativePath.toLowerCase().includes(q))
   })
 
+  // 字数统计：中日韩字符按「字」计，拉丁字母/数字/下划线/连字符按「词」计，
+  // 这与 Typora 的统计口径接近；Markdown 标记本身也会被算进去，属于可接受的近似。
   const wordCount = computed(() => {
     const text = content.value
     const chinese = (text.match(/[\u3400-\u9fff]/g) || []).length
@@ -179,6 +202,8 @@ export function useEditor() {
     }
   }
 
+  // 把一版内容压入历史栈：先丢弃当前指针之后的 redo 分支，再追加新快照；
+  // 栈深上限 100，超出后移除最旧一条，防止长文档写作时内存无限增长。
   function commitSnapshot(text) {
     if (history.value[historyIndex.value] === text) return
     history.value = history.value.slice(0, historyIndex.value + 1)
@@ -216,6 +241,8 @@ export function useEditor() {
     historyIndex.value = 0
   }
 
+  // 应用某个历史快照（撤销/重做共用）：重新 parseBlocks 重建整个块数组，
+  // 同时用 loading 标志屏蔽 watch(content) 的「误标脏」，并从 nextTick 起恢复监听。
   function applySnapshot(text) {
     clearHistoryTimer()
     loading.value = true
@@ -229,6 +256,8 @@ export function useEditor() {
     })
   }
 
+  // 撤销：先把 debounce 未落地的快照补齐，再回退一格。
+  // 不 flush 的话，刚输入的内容还没入栈，撤销会跳过它退到更早版本。
   function undo() {
     flushHistory()
     if (historyIndex.value <= 0) return
@@ -300,6 +329,12 @@ export function useEditor() {
     }
   }
 
+  /**
+   * 打开文件对话框。行为模仿 Typora：
+   *  - 当前窗口为空 -> 直接在当前窗口加载；
+   *  - 当前已有内容 -> 新开一个 WebviewWindow，用 ?file=<路径> 传递目标文件，
+   *    新窗口挂载时由 App.loadFileFromUrl 解析并加载，互不干扰当前草稿。
+   */
   async function openFile() {
     if (!requireTauri()) return
     const selected = await open({
@@ -355,6 +390,10 @@ export function useEditor() {
     }
   }
 
+  /**
+   * 保存文档。saveAs=true 或尚无 currentPath 时弹保存对话框；否则覆盖原文件。
+   * 返回 boolean 供关闭确认流程判断——用户取消对话框时返回 false，不应关闭窗口。
+   */
   async function saveFile(saveAs = false) {
     if (!requireTauri()) return false
     try {
@@ -652,6 +691,8 @@ ${renderDocumentHtml(content.value)}
     }, 1500)
   })
 
+  // 新建：用带一级标题的模板初始化，重置路径/脏标记/历史栈，并激活首块准备输入。
+  // 注意不清空 content 对应的草稿 watch —— watch 会在下一次输入时自动写入新草稿。
   function newFile() {
     const text = '# 未命名文档\n\n'
     content.value = text
@@ -679,6 +720,11 @@ ${renderDocumentHtml(content.value)}
     cursor.value = payload
   }
 
+  /**
+   * 激活某块并设置光标意图（caret 可以是 'start'/'end'/数字/对象），
+   * 真正聚焦由 BlockEditor 监听 active 变化时完成。
+   * 注意：这里刻意不直接操作 DOM，保持状态层与视图层解耦。
+   */
   function activateBlock(index, caret = 'end') {
     activeIndex.value = index
     pendingCaret.value = caret
@@ -820,6 +866,11 @@ ${renderDocumentHtml(content.value)}
     }
   }
 
+  /**
+   * 跳到下一处匹配：序号在匹配数组上循环（到末尾回到开头，
+   * 与 Typora 一致）。先算出命中处的光标信息再 activateBlock，
+   * 视图层监听 findScrollTick 把该位置滚动到中央。
+   */
   function findNext() {
     const matches = findMatches.value
     if (!matches.length) {
@@ -891,6 +942,11 @@ ${renderDocumentHtml(content.value)}
     notify('已替换 1 处', 'success')
   }
 
+  /**
+   * 全部替换：按块分组后逐块基于「可编辑文本」做替换，
+   * 保证替换处数与 findMatches 完全一致；绝不能在整篇 Markdown 源上直接替换，
+   * 否则会破坏 #、>、列表前缀等结构。替换后清空匹配序号并提示总数。
+   */
   function replaceAll() {
     const query = findQuery.value.trim()
     if (!query) { notify('请输入查找内容', 'warning'); return }
@@ -992,6 +1048,11 @@ ${renderDocumentHtml(content.value)}
     applyToSelection(textarea, text.replace(/(\*\*|__|\*|_|`|~~|<\/?u>)/g, ''))
   }
 
+  /**
+   * 段落/块级格式切换（标题级别、正文、列表、引用等）。
+   * 实现策略：先逐行剥离已有的块前缀（保留缩进），再按目标格式重新加前缀，
+   * 从而支持「在已有格式间直接切换」而非简单叠加。代码块/表格则走插入新块分支。
+   */
   function setBlockFormat(cmd) {
     let index = activeIndex.value
     if (index < 0) index = Math.max(0, blocks.value.length - 1)

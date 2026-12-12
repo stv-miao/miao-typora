@@ -1,3 +1,13 @@
+/**
+ * Vite 构建配置，针对 Tauri 开发做了专门调整。
+ *
+ * 关键点：
+ *  - 固定端口 1420 + strictPort：Tauri 启动时会等待这个确切端口，端口被占用就报错而非换端口；
+ *  - TAURI_DEV_HOST 存在时把 HMR 切到独立 ws 端口（1421），用于真机/远程调试场景；
+ *  - clearScreen:false 让 Rust 编译错误不被 Vite 刷屏清掉，方便同时排查前后端问题；
+ *  - 忽略监听 src-tauri：避免 Rust 文件变动触发前端无意义的整页重载。
+ *  - AutoImport/Components + ElementPlusResolver：让 ElMessage 等 API 和组件按需自动引入。
+ */
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 

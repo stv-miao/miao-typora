@@ -1,4 +1,12 @@
 <script setup>
+/**
+ * 根组件：组合所有子组件，并承担三件「跨组件」职责——
+ *  1. 全局快捷键与命令分发：把键盘/菜单/右键菜单统一收敛到 handleCommand()；
+ *  2. 跨块文本选择：活动块用独立 textarea，浏览器原生选区无法跨块，
+ *     这里在写作区上接管拖选，解析成「块索引+可见偏移」后交给 useEditor 消费；
+ *  3. 视图联动：大纲高亮扫描、查找命中滚动定位、打字机模式居中、关闭窗口守卫。
+ * 具体文档逻辑全部委托给 useEditor()，本组件几乎不碰 Markdown 文本本身。
+ */
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import MenuBar from './components/MenuBar.vue'
@@ -49,7 +57,11 @@ let selectingInDocument = false
 let textareaDrag = null // 从活动 textarea 起拖、尚未越界的临时状态
 let suppressNextClick = false
 
-// 把含行内标记的源文本前缀换算成渲染态的「可见文本」长度
+/**
+ * 把含行内标记的源文本前缀换算成渲染态的「可见文本」长度。
+ * 因为拖选起点来自 textarea（含 ** []() 等标记），而落点要映射到渲染 DOM，
+ * 必须先去掉这些不可见标记才能对齐偏移。与 useBlocks.visibleOffsetToSource 互逆。
+ */
 function sourcePrefixVisibleLength(text) {
   return text
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
@@ -370,6 +382,10 @@ function handleInsert(item) {
   }
 }
 
+/**
+ * 统一命令分发中心：菜单项、右键菜单、快捷键最终都汇入这里，
+ * 保证「同一个功能只有一处实现」。未知命令静默忽略，方便未来增量添加。
+ */
 function handleCommand(cmd) {
   if (cmd === 'export-pdf') { exportPdf(); return }
   if (cmd === 'export-html') { exportHtml(); return }
@@ -700,6 +716,12 @@ function onDocSelectionKeydownCapture(event) {
   }
 }
 
+/**
+ * 全局键盘快捷键处理器（冒泡阶段）。
+ * 分三层：无修饰键的功能键(F3/F8/F9/F11) -> Shift 组合 -> Ctrl/Meta 组合。
+ * 用 event.code（物理键位）判断符号，可避免不同键盘布局下 event.key 变化导致快捷键失效。
+ * 注意捕获阶段还有两个更优先的处理器（查找面板、跨块选区），会先于本函数拦截按键。
+ */
 function onKeydown(event) {
   const mod = event.ctrlKey || event.metaKey
   const key = /^Digit\d$/.test(event.code) ? event.code.slice(5) : event.key.toLowerCase()
@@ -832,6 +854,7 @@ async function loadFileFromUrl() {
 }
 
 // 统一的未保存确认框（Element Plus 风格）：返回 'save' | 'discard' | 'cancel'
+// 供「退出程序」与「关闭窗口守卫」两处复用，避免两套提示逻辑出现分歧。
 // 开启 distinguishCancelAndClose 后，点「不保存」抛 'cancel'，点 X / 按 Esc 抛 'close'。
 async function confirmUnsaved() {
   try {

@@ -1,15 +1,37 @@
+/**
+ * 块模型与 Markdown 渲染核心。
+ *
+ * 整个编辑器的数据模型只有一种结构：Block = { id, type, source }。
+ * 一篇文档 = Block[]，通过 serializeBlocks 落成 Markdown 文本，再通过 parseBlocks 还原。
+ * 本模块负责三类事情：
+ *   1. 文本 <-> 块 的双向转换（parseBlocks / serializeBlocks）；
+ *   2. Markdown -> HTML 的渲染（markdown-it + highlight.js），含下载/导出两种变体；
+ *   3. 「可见文本」与「Markdown 源文本」之间的偏移换算，供光标定位与跨块选区使用。
+ *
+ * 之所以不直接用 contenteditable 整篇编辑，是因为块模型能让每个段落/代码块/表格
+ * 各自维护编辑态，避免整篇 DOM 重排导致的光标跳动，同时保留 Markdown 纯文本可移植性。
+ */
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js/lib/common'
 
+// 自增 id：Vue 的 v-for :key 依赖它。用递增序号而非随机数，保证同一会话内稳定且可预测。
 let seq = 0
 export function nextId() {
   return `b${++seq}`
 }
 
+/** 工厂函数：创建一个块。type 决定 BlockEditor 用哪种编辑/渲染分支。 */
 export function makeBlock(type, source) {
   return { id: nextId(), type, source }
 }
 
+/**
+ * markdown-it 单例。
+ *  html:false  —— 关闭原生 HTML，防止文档里的 <script> 等被渲染（安全 + 下划线规则自主可控）；
+ *  linkify     —— 裸 URL 自动转链接；typographer —— 智能标点；
+ *  breaks:false—— 单换行不强制成 <br>，更贴近 Typora（软换行在段内折叠）。
+ *  highlight 钩子把围栏代码块交给 highlight.js，并包上 hljs class 以复用其主题配色。
+ */
 const md = new MarkdownIt({
   html: false,
   linkify: true,
@@ -42,6 +64,7 @@ md.inline.ruler.before('text', 'underline', underlineRule)
 md.renderer.rules.underline_open = () => '<u>'
 md.renderer.rules.underline_close = () => '</u>'
 
+/** 代码块语言下拉框的候选列表（value 即写进围栏首行的语言标识）。 */
 export const CODE_LANGUAGES = [
   'text', 'css', 'scss', 'less', 'html', 'xml', 'javascript', 'typescript',
   'json', 'vue', 'react', 'python', 'java', 'c', 'cpp', 'csharp', 'go',
@@ -49,6 +72,11 @@ export const CODE_LANGUAGES = [
   'ini', 'markdown', 'diff', 'lua', 'perl', 'makefile', 'plaintext'
 ]
 
+/**
+ * 拆解代码块的 source（形如 "```js\ncode\n```"）为 { fence, lang, code }。
+ * fence 保留原始反引号/波浪线长度；结尾围栏按 fence[0] 判断并剥离，
+ * 这样编辑态 textarea 里只呈现纯代码，输入后再原样拼回。
+ */
 export function parseCodeSource(source) {
   const lines = (source || '').replace(/\r\n/g, '\n').split('\n')
   const match = (lines[0] || '').match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/)
@@ -59,6 +87,10 @@ export function parseCodeSource(source) {
   return { fence, lang, code: body.join('\n') }
 }
 
+/**
+ * 语法高亮：命中语言则交给 hljs，否则 HTML 转义后原样输出（避免 XSS）。
+ * ignoreIllegals 容忍代码里的不完整片段，编辑中途也能高亮而不抛错。
+ */
 export function highlightCode(code, lang) {
   let out
   if (lang && hljs.getLanguage(lang)) {
@@ -135,6 +167,10 @@ function quoteHardBreaks(src) {
   }).join('\n')
 }
 
+/**
+ * 渲染一段行内 Markdown（列表行、表格单元格用），返回 HTML 片段。
+ * 不做整段渲染，只处理行内标记（粗体/斜体/链接/行内代码等），保持所在行的 DOM 结构。
+ */
 export function renderInlineText(text) {
   return restoreBr(rewriteImages(md.renderInline(protectBr(text))))
 }
@@ -172,6 +208,14 @@ export function htmlToMarkdown(node) {
   return Array.from(node.childNodes).map(serialize).join('')
 }
 
+/**
+ * 根据首行内容推断块类型。顺序不可随意调整：
+ *  - 任务列表 "- [ ]" 必须由 list 正则统一匹配（其前缀含 "- "）；
+ *  - 分隔线 "---" 要在列表前判断，否则会被当成无序列表；
+ *  - 独立图片整行匹配，作为单独 image 块展示可点击编辑条。
+ * 判定只取第一行，因此「一段以标题开头后跟普通文本」会被当作 heading，
+ * 这与 parseBlocks 的分块粒度保持一致。
+ */
 export function detectBlockType(source) {
   const first = (source || '').split('\n')[0] || ''
   if (/^\s*(```+|~~~+)/.test(first)) return 'code'
@@ -196,6 +240,14 @@ function isSpecialStart(line) {
   )
 }
 
+/**
+ * 把整篇 Markdown 文本切成块数组 —— 编辑器的「加载」入口。
+ *
+ * 算法：逐行扫描，遇到特殊起始行（围栏/标题/引用/列表/表格/分隔线/图片）就
+ * 持续吞并后续同类型行形成一个块，否则累积为 paragraph 直到遇到下一个特殊行。
+ * 关键细节见下方空行处理：需要在「保留用户手写的空段落」与「块间分隔符」之间区分，
+ * 这是本函数最容易出 bug 的地方。
+ */
 export function parseBlocks(markdown) {
   const lines = (markdown || '').replace(/\r\n/g, '\n').split('\n')
   const blocks = []
@@ -293,6 +345,11 @@ export function parseBlocks(markdown) {
   return blocks
 }
 
+/**
+ * parseBlocks 的逆运算：块数组 -> Markdown 文本，用于持久化与导出。
+ * 块之间统一用空行分隔；写回前去掉尾随空白，唯一例外是空列表项要补回
+ * 标记后的空格，避免重载时被 detectBlockType 误判为段落而丢失列表语法。
+ */
 export function serializeBlocks(blocks) {
   return blocks.map((block) => {
     let src = block.source.replace(/\s+$/, '')
@@ -310,6 +367,11 @@ export function serializeBlocks(blocks) {
 
 const LIST_PREFIX = /^\s*(?:[-*+]\s+\[[ x]\]\s+|[-*+]\s+|\d+\.\s+)/
 
+/**
+ * 取块的「可编辑文本」：剥离前缀标记，让 textarea 里只显示正文。
+ * 标题去掉 #、引用去掉 >、列表去掉列表标记并保留内容，其余类型原样返回。
+ * 与 fromEditableText 成对使用，共同保证「用户看到的」和「存储的 Markdown」分离。
+ */
 export function toEditableText(block) {
   const src = block.source || ''
   if (block.type === 'heading') return src.replace(/^\s*#{1,6}\s+/, '')
@@ -318,6 +380,10 @@ export function toEditableText(block) {
   return src
 }
 
+/**
+ * toEditableText 的逆运算：把编辑后的正文套回块前缀，还原为 Markdown source。
+ * 列表会逐行处理：有序列表按行序号重编号，并沿用原行的任务/无序标记类型。
+ */
 export function fromEditableText(block, text) {
   const src = block.source || ''
   if (block.type === 'heading') {
@@ -495,6 +561,11 @@ function splitTableRow(line) {
   return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
 }
 
+/**
+ * 解析表格 source 为结构化数据 { header, aligns, widths, rows }。
+ * 列宽权重取自分隔行 '-' 的个数（最少 3），这是一种「隐藏在合法 Markdown 里」的
+ * 持久化技巧：既不影响标准渲染，又能让拖拽后的列宽在重载后保持。
+ */
 export function parseTable(source) {
   const lines = (source || '').replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim())
   if (lines.length < 2) return { header: ['列1', '列2'], aligns: ['left', 'left'], widths: [6, 6], rows: [['', '']] }
@@ -523,6 +594,7 @@ export function parseTable(source) {
   }
 }
 
+/** parseTable 的逆运算：结构化表格 -> Markdown，单元格里的 | 转义为 \| 防止破坏列结构。 */
 export function serializeTable(table) {
   const { header, aligns, rows, widths } = table
   const sep = header.map((_, i) => {

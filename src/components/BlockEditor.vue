@@ -1,4 +1,20 @@
 <script setup>
+/**
+ * 单个块的编辑器 —— 全项目最复杂的组件，负责「一个块怎么显示、怎么编辑」。
+ *
+ * 设计核心：同一个块有两种形态，由 active 状态切换——
+ *  - 非激活：渲染态。普通块用 v-html 显示 Markdown 渲染结果；代码块/表格/列表
+ *    用专门容器；点击时在点击位置计算可见偏移，换算后 emit('activate') 进入编辑态。
+ *  - 激活态：根据 block.type 选择 textarea（段落/标题/引用）、覆盖式 textarea+高亮层
+ *    （代码）、contenteditable 表格、行级 contenteditable 列表。
+ *
+ * 几个必须理解的实现细节：
+ *  1. IME 组合期（composing）禁止把中间态拼音写入内容/历史，否则拼音会被固化；
+ *  2. 代码块用「透明 textarea 盖在高亮 <pre> 上」实现语法高亮，两层排版必须逐像素一致；
+ *  3. 表格/列表用 shallowRef 保存状态，输入期以 DOM 为准、失焦时才提交，
+ *     避免 Vue 重写 contenteditable 导致光标跳到开头；
+ *  4. 组件按 block.id 复用，类型切换时组件不重建，需手动同步 listState 并主动补焦点。
+ */
 import { ref, shallowRef, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   renderBlockSource, parseCodeSource, highlightCode, CODE_LANGUAGES,
@@ -151,6 +167,8 @@ function onImageError(event) {
   }
 }
 
+// 让 textarea 高度贴合内容：先归零再读 scrollHeight，
+// 否则 textarea 默认的两行高度会让块在获得焦点时突然「跳高」。
 function resize() {
   if (isCode.value || isTable.value) return
   const el = inputRef.value
@@ -304,6 +322,14 @@ function focusCell(ri, ci, offset = null) {
   })
 }
 
+/**
+ * 按 caret 意图把光标放进当前块。caret 的形态随块类型而变：
+ *  - textarea 块：'start'/'end'/数字/带 selectionStart-End 的对象（查找高亮）
+ *  - 代码块：同上，额外同步高亮层滚动
+ *  - 表格：{ table:true, ri, ci, offset } 定位到单元格
+ *  - 列表：数字或 { line, offset } 定位到某一行
+ * 所有偏移都 clamp 到合法范围，避免外部传入越界值导致异常。
+ */
 function focus(caret = props.caret) {
   nextTick(() => {
     if (isCode.value) {
@@ -1004,6 +1030,12 @@ watch(
   { immediate: true }
 )
 
+/**
+ * 表格列宽拖拽（编辑态与渲染态共用一套逻辑）。
+ * 权重 = 分隔行横线数量，松手时写回 source，因此列宽是真正持久化的 Markdown。
+ * 拖动过程中直接改现有 <colgroup> 的百分比，不触发 tableVersion++/v-html 重建，
+ * 否则表格 DOM 被替换会中断拖拽。
+ */
 // 拖拽列宽：按住表头右边缘的分隔手柄，调整相邻两列的 '-' 权重。
 // 权重即分隔行横线数量，松手时写回 source，实现真正 Markdown 兼容的持久化。
 let colDrag = null
@@ -1137,6 +1169,16 @@ onMounted(() => {
 
 onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
 
+/**
+ * 点击渲染态块：计算点击处的可见文本偏移并切到编辑态。
+ * 难点在于不同块的「可见文本」载体不同：
+ *  - 代码块取高亮层 <code>（偏移可直接使用）；
+ *  - 表格定位到具体单元格 {ri,ci}；
+ *  - 列表定位到具体行；
+ *  - 普通块先把可见偏移经 visibleOffsetToSource 换算回 Markdown 源偏移，
+ *    否则点在一行中间会落到末尾。
+ * 列宽拖拽刚结束时会补发 click，用时间戳屏蔽，避免误激活表格块。
+ */
 function onBlockClick(event) {
   if (props.active) return
   // 列宽拖拽结束后浏览器会补发一次 click，不应因此激活表格块

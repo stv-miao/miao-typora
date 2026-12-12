@@ -1,4 +1,9 @@
 <script setup>
+/**
+ * 偏好设置弹窗。左侧导航 + 右侧分节表单，通过 v-model 直接修改父级传入的 prefs 对象
+ * （该对象是 usePreferences 的单例 reactive，改动会被 watch 自动持久化，无需「保存」按钮）。
+ * 目前「文件/常规/编辑器/图像」有实际内容，其余分类是占位，等待后续实现。
+ */
 import { ref } from 'vue'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 

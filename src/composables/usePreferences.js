@@ -1,3 +1,13 @@
+/**
+ * 偏好设置模块（全局单例）。
+ *
+ * 设计要点：
+ *  - prefs 定义在模块作用域，因此无论多少个组件调用 usePreferences()，
+ *    拿到的都是同一个 reactive 对象，实现跨组件共享。
+ *  - 采用「默认值 + localStorage 覆盖」的合并策略加载：既兼容旧版本新增的配置项，
+ *    也能容忍损坏的本地数据（解析失败时整体回退到默认值）。
+ *  - 通过 deep watch 把任意层级的修改自动持久化，调用方无需手动保存。
+ */
 import { reactive, watch } from 'vue'
 
 const STORAGE_KEY = 'miao-typora:preferences'
@@ -29,12 +39,17 @@ export const DEFAULT_PREFERENCES = {
   spellCheck: false
 }
 
+/**
+ * 从 localStorage 读取偏好并与默认值合并。
+ * 展开顺序很关键：DEFAULT 在前、存储值在后，确保新增的默认项存在且用户已改过的值优先。
+ */
 function load() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return { ...DEFAULT_PREFERENCES }
     return { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) }
   } catch (_) {
+    // JSON 损坏 / 隐私模式禁用存储时静默回退，避免整个应用启动失败
     return { ...DEFAULT_PREFERENCES }
   }
 }
@@ -42,17 +57,20 @@ function load() {
 // 模块级单例：所有组件共享同一份偏好状态
 const prefs = reactive(load())
 
+// deep watch：偏好是扁平对象，但未来若嵌套也能覆盖；每次改动即写回磁盘。
+// 用 Object.assign 原地赋值而非重新赋值 prefs，是为了不破坏已持有该对象引用的组件。
 watch(
   prefs,
   (value) => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
-    } catch (_) { /* 忽略存储失败 */ }
+    } catch (_) { /* 忽略存储失败（配额已满 / 隐私模式） */ }
   },
   { deep: true }
 )
 
 export function usePreferences() {
+  // 恢复默认：原地写回默认值对象，触发上面的 watch 自动持久化
   function resetAll() {
     Object.assign(prefs, DEFAULT_PREFERENCES)
   }
