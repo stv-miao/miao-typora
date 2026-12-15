@@ -1,7 +1,7 @@
 {
   "name": "miao-typora",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "sync-version": "node scripts/sync-version.mjs",
+    "diagnose:memory": "node scripts/diagnose-memory.mjs",
     "predev": "node scripts/sync-version.mjs",
     "prebuild": "node scripts/sync-version.mjs",
     "pretauri": "node scripts/sync-version.mjs"

@@ -1,3 +1,130 @@
+<template>
+  <div class="app-shell" :class="{ focus: focusMode }">
+    <template v-if="!focusMode">
+      <MenuBar
+        :theme="theme"
+        :focus-mode="focusMode"
+        :typewriter-mode="typewriterMode"
+        :source-mode="sourceMode"
+        :sidebar-visible="sidebarVisible"
+        @command="handleCommand"
+        />
+    </template>
+
+    <div class="main-area">
+      <FileSidebar
+        v-if="sidebarVisible && !focusMode"
+        :mode="sidebarMode"
+        :files="filteredFiles"
+        :headings="headings"
+        :active-heading-index="activeHeadingIndex"
+        :current-path="currentPath"
+        :folder-path="folderPath"
+        :search-query="searchQuery"
+        :outline-collapsible="prefs.outlineCollapsible"
+        @update:mode="sidebarMode = $event"
+        @update:search-query="searchQuery = $event"
+        @select-file="loadPath"
+        @jump-heading="jumpToHeading"
+        @open-folder="openFolder"
+        @refresh="refreshFolder"
+        />
+
+      <main
+        ref="writingArea"
+        class="writing-area"
+        @scroll.passive="onWritingScroll"
+        @mousedown="onWritingMouseDown"
+        @mousemove="onWritingMouseMove"
+        @click.capture="onWritingClickCapture"
+        >
+        <textarea
+          v-if="sourceMode"
+          v-model="content"
+          class="source-input"
+          spellcheck="false"
+          placeholder="Markdown 源码…"
+          ></textarea>
+        <div v-else class="document">
+          <!-- 虚拟列表上下占位：撑出未渲染块的高度，保持滚动条与块位置正确 -->
+          <div class="virtual-spacer" :style="{ height: padTop + 'px' }"></div>
+          <BlockEditor
+            v-for="entry in visibleBlocks"
+            :key="entry.block.id"
+            :ref="(el) => setBlockRef(el, entry.index)"
+            :block="entry.block"
+            :index="entry.index"
+            :active="activeIndex === entry.index"
+            :caret="pendingCaret"
+            @activate="activateBlock"
+            @deactivate="deactivateBlock"
+            @update-source="updateBlockSource"
+            @enter="insertBlockAfter"
+            @split-block="splitBlock"
+            @backspace-empty="backspaceEmpty"
+            @move="moveFocus"
+            @escape="escapeBlock"
+            @caret="onCaret"
+            @measure="onBlockMeasure"
+            />
+          <div class="virtual-spacer" :style="{ height: padBottom + 'px' }"></div>
+          <div class="document-end" @click="insertBlockAfter(blocks.length - 1)">点击此处继续写作</div>
+        </div>
+      </main>
+    </div>
+
+    <StatusBar
+      v-if="!focusMode"
+      :word-count="wordCount"
+      :line-count="lineCount"
+      :cursor="cursor"
+      :is-dirty="isDirty"
+      :current-path="currentPath"
+      :block-count="blocks.length"
+      :active-index="activeIndex"
+      />
+
+    <FindPanel
+      :visible="findPanelVisible"
+      :find-query="findQuery"
+      :replace-query="replaceQuery"
+      :match-count="matchCount"
+      :current-match="currentMatchIndex"
+      @update:find-query="findQuery = $event"
+      @update:replace-query="replaceQuery = $event"
+      @find-prev="findPrev"
+      @find-next="findNext"
+      @replace="replaceCurrent"
+      @replace-all="replaceAll"
+      @close="closeFind"
+      />
+
+    <HelpDialog
+      :visible="helpVisible"
+      :tab="helpTab"
+      @close="helpVisible = false"
+      />
+
+    <PreferencesDialog
+      :visible="prefsVisible"
+      :prefs="prefs"
+      @close="prefsVisible = false"
+      @reset="resetPreferences"
+      @clear-drafts="clearDrafts"
+      @clear-history="clearHistory"
+      />
+
+    <button v-if="focusMode" class="exit-focus" @click="toggleFocusMode">退出专注模式 (Esc)</button>
+
+    <ContextMenu
+      :visible="contextMenuVisible"
+      :x="contextMenuPos.x"
+      :y="contextMenuPos.y"
+      @command="onContextCommand"
+      @close="contextMenuVisible = false"
+      />
+  </div>
+</template>
 <script setup>
 /**
  * 根组件：组合所有子组件，并承担三件「跨组件」职责——
@@ -20,6 +147,7 @@ import ContextMenu from './components/ContextMenu.vue'
 import { useEditor } from './composables/useEditor.js'
 import { usePreferences } from './composables/usePreferences.js'
 import { detectBlockType } from './composables/useBlocks.js'
+import { useVirtualList } from './composables/useVirtualList.js'
 
 const {
   content, blocks, activeIndex, pendingCaret, currentPath, currentName,
@@ -44,6 +172,13 @@ const prefsVisible = ref(false)
 const blockRefs = []
 const sourceMode = ref(false)
 const writingArea = ref(null)
+
+// 【虚拟列表】只渲染视口附近的块，视口外不创建组件/DOM。
+// scrollTop / viewportHeight 由 writingArea 的滚动事件同步。
+const scrollTop = ref(0)
+const viewportHeight = ref(800)
+const virt = useVirtualList({ blocks, scrollTop, viewportHeight, activeIndex })
+const { visibleBlocks, padTop, padBottom, totalHeight } = virt
 // 当前正文所在标题的块索引，用于大纲高亮（随滚动更新）
 const activeHeadingIndex = ref(-1)
 let headingScanFrame = 0
@@ -244,6 +379,7 @@ function deleteDocSelection() {
 
 function setBlockRef(el, index) {
   if (el) blockRefs[index] = el
+  else delete blockRefs[index]
 }
 
 function activeTextarea() {
@@ -504,20 +640,41 @@ function caretRectInBlock(blockEl, caret) {
 
 // behavior 传 'instant' 时跳过平滑动画，直接定位（用于查找/替换的连续跳转）。
 // caret 为命中处的光标信息：长代码块按具体行居中，而不是只把整块顶部对齐。
-function centerBlock(index, behavior = 'smooth', caret = null) {
+// align='center'（默认）：查找跳转/打字机模式，把目标居中；
+// align='top'：大纲点击跳转，把目标标题对齐到视口顶部。
+// 之所以区分：scanActiveHeading 的判定线在视口顶部下方 120px，若把标题滚到正中，
+// 判定线会落在它上方的标题上，导致点击 A 却高亮 B。顶部对齐让二者一致。
+function centerBlock(index, behavior = 'smooth', caret = null, align = 'center') {
   if (index < 0 || sourceMode.value || !writingArea.value) return
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  const off = virt.offsets.value
+  if (index >= off.length - 1) return
+  const area = writingArea.value
+  // 【虚拟列表】目标块可能未渲染：先用 offsets 把它滚进视口（同步 scrollTop 驱动渲染），
+  // 等下一帧块已挂载后再做基于真实 DOM 的精细定位（caret 行级定位需要 DOM）。
+  const blockTop = off[index]
+  const blockBottom = off[index + 1]
+  const areaH = area.clientHeight
+  const aim = align === 'top'
+    ? blockTop - 16
+    : (blockTop + blockBottom) / 2 - areaH / 2
+  const wantTop = Math.max(0, Math.min(aim, virt.totalHeight.value - areaH))
+  if (Math.abs(wantTop - area.scrollTop) > 1) {
+    area.scrollTop = wantTop
+    scrollTop.value = wantTop
+  }
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = 0
-    const area = writingArea.value
     const el = area?.querySelector(`.block[data-index="${index}"]`)
     if (!el) return
     const areaRect = area.getBoundingClientRect()
     const anchor = (caret && caretRectInBlock(el, caret)) || el.getBoundingClientRect()
     // 超过视口高度的锚点改为顶部对齐，避免底部被裁切
-    const targetTop = anchor.height > areaRect.height
+    const targetTop = align === 'top'
       ? areaRect.top + 16
-      : areaRect.top + (areaRect.height - anchor.height) / 2
+      : (anchor.height > areaRect.height
+        ? areaRect.top + 16
+        : areaRect.top + (areaRect.height - anchor.height) / 2)
     const delta = anchor.top - targetTop
     if (Math.abs(delta) < 1) return
     area.scrollTo({ top: Math.max(0, area.scrollTop + delta), behavior })
@@ -536,13 +693,16 @@ function scanActiveHeading() {
     activeHeadingIndex.value = -1
     return
   }
+  // 【虚拟列表】标题块可能未渲染，改用 offsets 数据算位置，脱离 DOM 依赖。
+  // offsets[i] 是第 i 块相对文档顶部的 Y；加上文档 padding-top 与视口顶部即屏幕坐标。
   const areaRect = writingArea.value.getBoundingClientRect()
   const probe = areaRect.top + Math.min(120, areaRect.height * 0.25)
+  const docTop = areaRect.top - scrollTop.value
+  const off = virt.offsets.value
   let current = headings.value[0].index
   for (const heading of headings.value) {
-    const el = writingArea.value.querySelector(`.block[data-index="${heading.index}"]`)
-    if (!el) continue
-    if (el.getBoundingClientRect().top > probe) break
+    const y = docTop + (off[heading.index] || 0)
+    if (y > probe) break
     current = heading.index
   }
   activeHeadingIndex.value = current
@@ -553,6 +713,30 @@ function scheduleActiveHeadingScan() {
   headingScanFrame = requestAnimationFrame(scanActiveHeading)
 }
 
+// 【虚拟列表】滚动时同步 scrollTop，驱动可见块区间重算。
+// passive 监听，不阻塞滚动；rAF 合并一帧内的多次滚动事件。
+let virtScrollFrame = 0
+function onWritingScroll() {
+  scheduleActiveHeadingScan()
+  if (virtScrollFrame) return
+  virtScrollFrame = requestAnimationFrame(() => {
+    virtScrollFrame = 0
+    if (writingArea.value) scrollTop.value = writingArea.value.scrollTop
+  })
+}
+
+// 【虚拟列表】接收 BlockEditor 上报的实测高度，更新高度缓存与滚动锚点
+function onBlockMeasure(index, height) {
+  virt.onMeasure(index, height)
+}
+
+function onViewportResize() {
+  if (writingArea.value) viewportHeight.value = writingArea.value.clientHeight || viewportHeight.value
+}
+
+// 文档整体替换（加载文件/撤销重做重建块）后清空高度缓存，避免旧块 id 残留导致偏移错乱
+watch(() => blocks.value.map((b) => b.id).join(','), () => virt.reset())
+
 // 标题集合变化（文档切换、编辑标题）后重新判定；源码模式没有块，清空高亮。
 watch(() => headings.value.map((h) => h.index).join(','), scheduleActiveHeadingScan)
 watch(sourceMode, scheduleActiveHeadingScan)
@@ -560,8 +744,9 @@ watch(sourceMode, scheduleActiveHeadingScan)
 function jumpToHeading({ index }) {
   if (sourceMode.value) return
   activateBlock(index, 'end')
+  // 顶部对齐 + 立即置高亮，随后滚动触发的 scanActiveHeading 会算出同一标题，不会再覆盖。
   activeHeadingIndex.value = index
-  centerBlock(index)
+  centerBlock(index, 'smooth', null, 'top')
 }
 
 function toggleSourceMode() {
@@ -933,6 +1118,9 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('mouseup', onWritingMouseUp)
   document.addEventListener('contextmenu', onContextMenu)
+  window.addEventListener('resize', onViewportResize)
+  // 【虚拟列表】初次测量视口高度，决定可见块区间大小
+  if (writingArea.value) viewportHeight.value = writingArea.value.clientHeight || viewportHeight.value
   await loadFileFromUrl()
   await setupCloseGuard()
   // 启动聚焦第一行：loadFileFromUrl 可能重建 blocks，等它完成后再激活，
@@ -948,134 +1136,14 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('mouseup', onWritingMouseUp)
   document.removeEventListener('contextmenu', onContextMenu)
+  window.removeEventListener('resize', onViewportResize)
   if (headingScanFrame) cancelAnimationFrame(headingScanFrame)
+  if (virtScrollFrame) cancelAnimationFrame(virtScrollFrame)
   if (unlistenClose) unlistenClose()
 })
 </script>
 
-<template>
-  <div class="app-shell" :class="{ focus: focusMode }">
-    <template v-if="!focusMode">
-      <MenuBar
-        :theme="theme"
-        :focus-mode="focusMode"
-        :typewriter-mode="typewriterMode"
-        :source-mode="sourceMode"
-        :sidebar-visible="sidebarVisible"
-        @command="handleCommand"
-      />
-    </template>
 
-    <div class="main-area">
-      <FileSidebar
-        v-if="sidebarVisible && !focusMode"
-        :mode="sidebarMode"
-        :files="filteredFiles"
-        :headings="headings"
-        :active-heading-index="activeHeadingIndex"
-        :current-path="currentPath"
-        :folder-path="folderPath"
-        :search-query="searchQuery"
-        :outline-collapsible="prefs.outlineCollapsible"
-        @update:mode="sidebarMode = $event"
-        @update:search-query="searchQuery = $event"
-        @select-file="loadPath"
-        @jump-heading="jumpToHeading"
-        @open-folder="openFolder"
-        @refresh="refreshFolder"
-      />
-
-      <main
-        ref="writingArea"
-        class="writing-area"
-        @scroll.passive="scheduleActiveHeadingScan"
-        @mousedown="onWritingMouseDown"
-        @mousemove="onWritingMouseMove"
-        @click.capture="onWritingClickCapture"
-      >
-        <textarea
-          v-if="sourceMode"
-          v-model="content"
-          class="source-input"
-          spellcheck="false"
-          placeholder="Markdown 源码…"
-        ></textarea>
-        <div v-else class="document">
-          <BlockEditor
-            v-for="(block, index) in blocks"
-            :key="block.id"
-            :ref="(el) => setBlockRef(el, index)"
-            :block="block"
-            :index="index"
-            :active="activeIndex === index"
-            :caret="pendingCaret"
-            @activate="activateBlock"
-            @deactivate="deactivateBlock"
-            @update-source="updateBlockSource"
-            @enter="insertBlockAfter"
-            @split-block="splitBlock"
-            @backspace-empty="backspaceEmpty"
-            @move="moveFocus"
-            @escape="escapeBlock"
-            @caret="onCaret"
-          />
-          <div class="document-end" @click="insertBlockAfter(blocks.length - 1)">点击此处继续写作</div>
-        </div>
-      </main>
-    </div>
-
-    <StatusBar
-      v-if="!focusMode"
-      :word-count="wordCount"
-      :line-count="lineCount"
-      :cursor="cursor"
-      :is-dirty="isDirty"
-      :current-path="currentPath"
-      :block-count="blocks.length"
-      :active-index="activeIndex"
-    />
-
-    <FindPanel
-      :visible="findPanelVisible"
-      :find-query="findQuery"
-      :replace-query="replaceQuery"
-      :match-count="matchCount"
-      :current-match="currentMatchIndex"
-      @update:find-query="findQuery = $event"
-      @update:replace-query="replaceQuery = $event"
-      @find-prev="findPrev"
-      @find-next="findNext"
-      @replace="replaceCurrent"
-      @replace-all="replaceAll"
-      @close="closeFind"
-    />
-
-    <HelpDialog
-      :visible="helpVisible"
-      :tab="helpTab"
-      @close="helpVisible = false"
-    />
-
-    <PreferencesDialog
-      :visible="prefsVisible"
-      :prefs="prefs"
-      @close="prefsVisible = false"
-      @reset="resetPreferences"
-      @clear-drafts="clearDrafts"
-      @clear-history="clearHistory"
-    />
-
-    <button v-if="focusMode" class="exit-focus" @click="toggleFocusMode">退出专注模式 (Esc)</button>
-
-    <ContextMenu
-      :visible="contextMenuVisible"
-      :x="contextMenuPos.x"
-      :y="contextMenuPos.y"
-      @command="onContextCommand"
-      @close="contextMenuVisible = false"
-    />
-  </div>
-</template>
 
 <style scoped>
 .app-shell {
@@ -1100,6 +1168,11 @@ onBeforeUnmount(() => {
   max-width: 1400px;
   margin: 0 auto;
   padding: 48px 64px 40vh;
+}
+/* 虚拟列表占位：撑出视口外未渲染块的高度，保持滚动条与定位正确 */
+.virtual-spacer {
+  width: 100%;
+  pointer-events: none;
 }
 .app-shell.focus .document { padding-top: 12vh; }
 .source-input {

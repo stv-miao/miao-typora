@@ -12,7 +12,52 @@
  * 各自维护编辑态，避免整篇 DOM 重排导致的光标跳动，同时保留 Markdown 纯文本可移植性。
  */
 import MarkdownIt from 'markdown-it'
-import hljs from 'highlight.js/lib/common'
+// 【内存优化】不用 highlight.js/lib/common —— 它会在启动时把约 37 种语言的
+// grammar 全部注册进 JS 堆常驻，而本编辑器只用 CODE_LANGUAGES 白名单里的那一批。
+// 改为 core + 按需注册：常驻对象更少，主 chunk 更小，首屏解析峰值更低。
+import hljs from 'highlight.js/lib/core'
+import plaintext from 'highlight.js/lib/languages/plaintext'
+import css from 'highlight.js/lib/languages/css'
+import scss from 'highlight.js/lib/languages/scss'
+import less from 'highlight.js/lib/languages/less'
+import xml from 'highlight.js/lib/languages/xml'
+import json from 'highlight.js/lib/languages/json'
+import javascript from 'highlight.js/lib/languages/javascript'
+import typescript from 'highlight.js/lib/languages/typescript'
+import python from 'highlight.js/lib/languages/python'
+import java from 'highlight.js/lib/languages/java'
+import c from 'highlight.js/lib/languages/c'
+import cpp from 'highlight.js/lib/languages/cpp'
+import csharp from 'highlight.js/lib/languages/csharp'
+import go from 'highlight.js/lib/languages/go'
+import rust from 'highlight.js/lib/languages/rust'
+import php from 'highlight.js/lib/languages/php'
+import ruby from 'highlight.js/lib/languages/ruby'
+import swift from 'highlight.js/lib/languages/swift'
+import kotlin from 'highlight.js/lib/languages/kotlin'
+import sql from 'highlight.js/lib/languages/sql'
+import bash from 'highlight.js/lib/languages/bash'
+import yaml from 'highlight.js/lib/languages/yaml'
+import ini from 'highlight.js/lib/languages/ini'
+import markdown from 'highlight.js/lib/languages/markdown'
+import diff from 'highlight.js/lib/languages/diff'
+import lua from 'highlight.js/lib/languages/lua'
+import perl from 'highlight.js/lib/languages/perl'
+import makefile from 'highlight.js/lib/languages/makefile'
+
+// 只注册白名单语言。别名由各 language 自带的 aliases 提供：
+// xml→html/xhtml、bash→shell、plaintext→text/txt 等，无需重复注册。
+const HLJS_LANGUAGES = {
+  plaintext, css, scss, less, xml, json, javascript, typescript, python,
+  java, c, cpp, csharp, go, rust, php, ruby, swift, kotlin, sql, bash,
+  yaml, ini, markdown, diff, lua, perl, makefile
+}
+for (const [name, grammar] of Object.entries(HLJS_LANGUAGES)) {
+  hljs.registerLanguage(name, grammar)
+}
+// bash 的单语言包别名只有 sh；common 包里的 shell 别名在此补回，
+// 保证白名单中的 'shell' 围栏仍能高亮（否则会回退成纯文本转义）。
+hljs.registerAliases('shell', { languageName: 'bash' })
 
 // 自增 id：Vue 的 v-for :key 依赖它。用递增序号而非随机数，保证同一会话内稳定且可预测。
 let seq = 0
@@ -179,6 +224,27 @@ export function renderInlineText(text) {
 // 保留原文的图片路径，使导出的文件可在任意环境按相对路径定位图片。
 export function renderDocumentHtml(markdown) {
   return restoreBr(md.render(protectBr(markdown || '')))
+}
+
+/**
+ * 剥离 Markdown 标记得到「可见文本」，专供字数统计使用。
+ * 纯字符串正则处理，不经 markdown-it 渲染也不建 DOM —— 字数统计是 computed，
+ * 依赖 content，每次按键都会重算；若走全量 render + DOMParser，长文档下每次
+ * 输入都是一次整篇解析，GC 峰值明显。这里用近似正则保持 Typora「数可见文字」
+ * 的口径（标记符、链接 URL 不计入），换来 O(n) 的轻量开销。
+ */
+export function stripMarkdownText(markdown) {
+  return (markdown || '')
+    .replace(/^\s*(```+|~~~+)[^\n]*$/gm, '')            // 代码围栏行
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')              // 图片整段（渲染后无文字）
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')            // 链接保留锚文本
+    .replace(/<\/?u>/g, '')                            // 下划线标签
+    .replace(/^\s*#{1,6}\s+/gm, '')                    // 标题 #
+    .replace(/^\s*(?:>\s?|[-*+]\s+|\d+\.\s+)/gm, '')  // 引用 / 列表符号
+    .replace(/^\s*(-{3,}|\*{3,}|_{3,})\s*$/gm, '')      // 分隔线
+    .replace(/\|/g, ' ')                              // 表格竖线
+    .replace(/(\*\*|__|~~|\*|_|`)/g, '')               // 强调 / 删除线 / 行内代码
+    .replace(/\\(.)/g, '$1')                           // 转义反斜杠
 }
 
 // 判断一段 Markdown 是否为「独立图片块」：整行只有一个 ![alt](url)

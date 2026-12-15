@@ -20,7 +20,7 @@ import { ElMessage } from 'element-plus'
 import {
   parseBlocks, serializeBlocks, detectBlockType, makeBlock,
   toEditableText, fromEditableText, parseCodeSource, setImageResolver,
-  visibleOffsetToSource, renderDocumentHtml
+  visibleOffsetToSource, renderDocumentHtml, stripMarkdownText
 } from './useBlocks.js'
 import { usePreferences } from './usePreferences.js'
 
@@ -179,10 +179,11 @@ export function useEditor() {
     return files.value.filter((file) => file.relativePath.toLowerCase().includes(q))
   })
 
-  // 字数统计：中日韩字符按「字」计，拉丁字母/数字/下划线/连字符按「词」计，
-  // 这与 Typora 的统计口径接近；Markdown 标记本身也会被算进去，属于可接受的近似。
+  // 字数统计：中日韩字符按「字」计，拉丁字母/数字/下划线/连字符按「词」计。
+  // 【优化】用轻量正则剥离 Markdown 标记后再统计：标记符与链接 URL 不计入，
+  // 与 Typora「统计可见文字」口径一致，且避免每次按键全量 render + 建 DOM。
   const wordCount = computed(() => {
-    const text = content.value
+    const text = stripMarkdownText(content.value)
     const chinese = (text.match(/[\u3400-\u9fff]/g) || []).length
     const words = (text.match(/[A-Za-z0-9_'-]+/g) || []).length
     return chinese + words
@@ -202,13 +203,20 @@ export function useEditor() {
     }
   }
 
-  // 把一版内容压入历史栈：先丢弃当前指针之后的 redo 分支，再追加新快照；
-  // 栈深上限 100，超出后移除最旧一条，防止长文档写作时内存无限增长。
+  // 把一版内容压入历史栈：先丢弃当前指针之后的 redo 分支，再追加新快照。
+  // 每个快照是整篇 content 字符串（约等于文档体积），栈深上限按文档大小动态收敛：
+  // 上限 = clamp(4MB / 文档体积, 20, 100)，大文档只保留更少快照，
+  // 避免「100 × 文档体积」的常驻 JS 堆（1MB 文档时从 100MB 降到约 20MB）。
+  function historyLimit() {
+    const size = content.value.length * 2 // JS 字符串按 UTF-16 计，约 2 字节/字符
+    return Math.min(100, Math.max(20, Math.floor((4 * 1024 * 1024) / Math.max(size, 1))))
+  }
   function commitSnapshot(text) {
     if (history.value[historyIndex.value] === text) return
     history.value = history.value.slice(0, historyIndex.value + 1)
     history.value.push(text)
-    if (history.value.length > 100) history.value.shift()
+    const limit = historyLimit()
+    while (history.value.length > limit) history.value.shift()
     historyIndex.value = history.value.length - 1
   }
 

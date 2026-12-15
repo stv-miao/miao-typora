@@ -32,10 +32,11 @@ const props = defineProps({
 
 const emit = defineEmits([
   'activate', 'deactivate', 'update-source', 'enter', 'split-block',
-  'backspace-empty', 'move', 'escape', 'caret'
+  'backspace-empty', 'move', 'escape', 'caret', 'measure'
 ])
 
 const inputRef = ref(null)
+const rootEl = ref(null)
 // IME 组合标志：组合期间禁止把拼音中间态写入内容/历史（部分输入法的 input 事件 isComposing 不可靠）
 let composing = false
 const highlightRef = ref(null)
@@ -77,8 +78,9 @@ const editableText = computed(() => toEditableText(props.block))
 const headingLevel = computed(() => getHeadingLevel(props.block))
 const headingSizes = ['1.9em', '1.5em', '1.25em', '1.1em', '1em', '1em']
 const codeInfo = computed(() => parseCodeSource(props.block.source))
+// 【优化】渲染态与编辑态共用同一份高亮结果：二者原本是两个计算完全相同的 computed，
+// 会对同一段代码跑两遍 highlight.js 并各存一份 HTML。合并后只算一次、只存一份。
 const codeHtml = computed(() => highlightCode(codeInfo.value.code, codeInfo.value.lang))
-const editableCodeHtml = computed(() => highlightCode(codeInfo.value.code, codeInfo.value.lang))
 // 空代码块连续退格计数：空内容时连按两次退格删除整个代码块
 const emptyCodeBackspaces = ref(0)
 // 空列表连续退格计数：只剩一个空列表行时，连按两次退格删除整个列表块
@@ -1152,6 +1154,17 @@ onBeforeUnmount(() => {
   document.removeEventListener('mouseup', onColResizeEnd)
 })
 
+// 【虚拟列表】块真实高度（含 0.35em 下边距）测量后上报给 App，
+// 用于维护每块高度缓存与前缀和偏移。ResizeObserver 能覆盖编辑换行、字体缩放、
+// 图片加载完成等一切高度变化；边缘差值过滤避免布局抖动引起的无意义更新。
+let heightObserver = null
+function reportHeight() {
+  const el = rootEl.value
+  if (!el) return
+  const h = el.getBoundingClientRect().height
+  if (h > 0) emit('measure', props.index, h)
+}
+
 onMounted(() => {
   if (props.active) {
     // 新插入的块挂载时 active 已为 true，watch(active) 不会触发，
@@ -1165,9 +1178,18 @@ onMounted(() => {
     focus()
   }
   document.addEventListener('click', onDocumentClick)
+  if (typeof ResizeObserver !== 'undefined') {
+    heightObserver = new ResizeObserver(reportHeight)
+    if (rootEl.value) heightObserver.observe(rootEl.value)
+    nextTick(reportHeight)
+  }
 })
 
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocumentClick)
+  heightObserver?.disconnect()
+  heightObserver = null
+})
 
 /**
  * 点击渲染态块：计算点击处的可见文本偏移并切到编辑态。
@@ -1235,6 +1257,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
 
 <template>
   <div
+    ref="rootEl"
     class="block"
     :class="[`block-${block.type}`, { active }]"
     :data-index="index"
@@ -1301,7 +1324,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
 
     <template v-if="isCode">
       <div v-if="active" class="code-editor">
-        <pre ref="highlightRef" class="code-highlight hljs"><code v-html="editableCodeHtml"></code></pre>
+        <pre ref="highlightRef" class="code-highlight hljs"><code v-html="codeHtml"></code></pre>
         <textarea
           ref="inputRef"
           class="code-input"
