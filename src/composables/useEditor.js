@@ -761,13 +761,13 @@ ${renderDocumentHtml(content.value)}
     activateBlock(index, 'end')
   }
 
-  function setBlockContent(index, source, type) {
+  function setBlockContent(index, source, type, caret = 'end') {
     const block = blocks.value[index]
     if (!block) return
     block.source = source
     if (type) block.type = type
     syncContent()
-    activateBlock(index, 'end')
+    activateBlock(index, caret)
   }
 
   // 把一个块拆成多个块（列表末行退出、一级项转普通文本等）
@@ -1067,9 +1067,25 @@ ${renderDocumentHtml(content.value)}
       'heading-1': 1, 'heading-2': 2, 'heading-3': 3,
       'heading-4': 4, 'heading-5': 5, 'heading-6': 6
     }
+    // 标题快捷键切换：当前块已是同一级别标题时再次按下，取消标题并恢复为正文。
+    // 若当前是其他级别标题，则仍按原语义切换级别（例如 H2 上按 Ctrl+1 变为 H1）。
+    let effectiveCmd = cmd
+    if (headingLevels[cmd]) {
+      const headingMatch = (block.source || '').match(/^\s*(#{1,6})\s+/)
+      if (headingMatch && headingMatch[1].length === headingLevels[cmd]) effectiveCmd = 'paragraph'
+    }
     const prefixes = { ul: '- ', ol: '1. ', task: '- [ ] ', quote: '> ' }
-    const isFormatCmd = headingLevels[cmd] || cmd === 'paragraph' || prefixes[cmd]
+    const isFormatCmd = headingLevels[effectiveCmd] || effectiveCmd === 'paragraph' || prefixes[effectiveCmd]
     if (isFormatCmd) {
+      // 记住编辑态光标/选区：格式切换只增删块前缀，可编辑文本不变，偏移可直接复用。
+      // 传对象形态的 caret，BlockEditor 的 caret watch 才会对已激活块重新设置选区。
+      const el = document.activeElement
+      const caret = el && el.tagName === 'TEXTAREA' && el.closest('.block.active')
+        ? {
+            selectionStart: Math.min(el.selectionStart ?? el.value.length, el.value.length),
+            selectionEnd: Math.min(el.selectionEnd ?? el.selectionStart ?? el.value.length, el.value.length)
+          }
+        : 'end'
       // 逐行去掉已有块前缀（保留缩进层级），再按目标格式重新加前缀。
       // 任务列表前缀必须排在普通列表前，否则 '- [ ] a' 会残留 '[ ] '。
       const lines = (block.source || '').split('\n').map((line) => {
@@ -1081,18 +1097,19 @@ ${renderDocumentHtml(content.value)}
         return { indent, text }
       })
       let next
-      if (headingLevels[cmd]) {
-        const hashes = '#'.repeat(headingLevels[cmd])
+      if (headingLevels[effectiveCmd]) {
+        const hashes = '#'.repeat(headingLevels[effectiveCmd])
         next = lines.map((ln, i) => `${ln.indent}${i === 0 ? hashes + ' ' : ''}${ln.text}`).join('\n')
-      } else if (cmd === 'paragraph') {
+      } else if (effectiveCmd === 'paragraph') {
         next = lines.map((ln) => `${ln.indent}${ln.text}`).join('\n')
-      } else if (cmd === 'ol') {
+      } else if (effectiveCmd === 'ol') {
         next = lines.map((ln, i) => `${ln.indent}${i + 1}. ${ln.text}`).join('\n')
       } else {
-        next = lines.map((ln) => `${ln.indent}${prefixes[cmd]}${ln.text}`).join('\n')
+        next = lines.map((ln) => `${ln.indent}${prefixes[effectiveCmd]}${ln.text}`).join('\n')
       }
-      const type = headingLevels[cmd] ? 'heading' : cmd === 'paragraph' ? 'paragraph' : detectBlockType(next)
-      setBlockContent(index, next, type)
+      const type = headingLevels[effectiveCmd] ? 'heading'
+        : effectiveCmd === 'paragraph' ? 'paragraph' : detectBlockType(next)
+      setBlockContent(index, next, type, caret)
       return
     }
     const templates = {
@@ -1189,6 +1206,50 @@ ${renderDocumentHtml(content.value)}
     setBlockContent(index, `${'#'.repeat(level)}${match[2]}${match[3]}`, 'heading')
   }
 
+  /**
+   * 智能助手：把生成结果按目标范围写回文档，合并为一条可撤销的历史快照。
+   * target: 'block' 替换当前块 / 'document' 整篇替换 / 'append' 追加到文末
+   */
+  function applyAiEdit(target, text) {
+    let next = String(text ?? '').trim()
+    // 容忍模型偶尔套一层 Markdown 代码围栏
+    next = next.replace(/^```(?:markdown|md)?\s*\n/i, '').replace(/\n```\s*$/, '').trim()
+    if (!next) return false
+    flushHistory()
+    if (target === 'block') {
+      const index = activeIndex.value
+      if (index < 0 || !blocks.value[index]) return false
+      const existing = String(blocks.value[index].source || '').replace(/\s+$/, '')
+      if (!existing) {
+        setBlockContent(index, next, detectBlockType(next))
+      } else {
+        // 「当前块」采用追加语义：先插一个空段落块留出可见空行，再放 AI 输出
+        const inserted = [makeBlock('paragraph', ''), ...parseBlocks(next)]
+        blocks.value.splice(index + 1, 0, ...inserted)
+        syncContent()
+        activateBlock(index + 2, 'end')
+      }
+      commitSnapshot(content.value)
+      return true
+    }
+    if (target === 'append') {
+      // 追加到文末：先留一个空行间隔，再插入 AI 输出；末尾已有空段落则不重复加
+      const added = parseBlocks(next)
+      const last = blocks.value[blocks.value.length - 1]
+      const hasTrailingBlank = last && last.type === 'paragraph' && !String(last.source || '').trim()
+      const inserted = hasTrailingBlank ? added : [makeBlock('paragraph', ''), ...added]
+      const firstAdded = blocks.value.length
+      blocks.value.push(...inserted)
+      syncContent()
+      activateBlock(firstAdded + inserted.length - added.length, 'end')
+      commitSnapshot(content.value)
+      return true
+    }
+    applySnapshot(next)
+    commitSnapshot(next)
+    return true
+  }
+
   function showHelp(tab = 'shortcuts') {
     helpTab.value = tab
     helpVisible.value = true
@@ -1269,6 +1330,7 @@ ${renderDocumentHtml(content.value)}
     setBlockFormat,
     insertImage,
     adjustHeading,
+    applyAiEdit,
     showHelp,
     notify
   }

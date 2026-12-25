@@ -10,6 +10,8 @@ defineProps({
   tab: { type: String, default: 'shortcuts' }
 })
 
+import appIcon from '../assets/logo-icon.svg'
+
 const emit = defineEmits(['close'])
 
 const groups = [
@@ -48,7 +50,7 @@ const groups = [
     title: '段落',
     items: [
       ['正文段落', 'Ctrl + 0'],
-      ['一 ~ 六级标题', 'Ctrl + 1 ~ 6'],
+      ['一 ~ 六级标题（同级再按取消）', 'Ctrl + 1 ~ 6'],
       ['提升 / 降低标题级别', 'Ctrl + = / Ctrl + -'],
       ['无序列表', 'Ctrl + Shift + ]'],
       ['有序列表', 'Ctrl + Shift + ['],
@@ -116,7 +118,7 @@ const features = [
 
       <div v-else class="content about">
         <div class="about-hero">
-          <div class="about-logo">M</div>
+          <img :src="appIcon" alt="miaoTypora" class="about-logo" />
           <div>
             <h2 class="about-name">miaoTypora</h2>
             <p class="about-tagline">轻量、专注的本地 Markdown 写作工具</p>
@@ -210,13 +212,10 @@ const features = [
   width: 48px;
   height: 48px;
   flex: 0 0 48px;
-  display: grid;
-  place-items: center;
+  display: block;
+  object-fit: cover;
   border-radius: 12px;
-  background: var(--accent);
-  color: var(--bg);
-  font-size: 24px;
-  font-weight: 700;
+  border: 1px solid var(--border);
 }
 .about-name { margin: 0; font-size: 20px; }
 .about-tagline { margin: 4px 0 0; font-size: 12px; color: var(--text-soft); }

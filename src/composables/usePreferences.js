@@ -34,6 +34,10 @@ export const DEFAULT_PREFERENCES = {
   imagePrefixSlash: false,           // 为相对路径添加 /
   imageEscapeUrl: false,             // 插入时自动转义图片 URL
   imageUploadService: 'none',        // 上传服务
+  // 智能助手
+  aiEnabled: false,                  // 启用智能助手
+  aiModels: [],                      // AI 模型列表：[{ id, name, baseUrl, modelId, apiKey }]
+  aiActiveModelId: '',               // 当前选用的模型 id（单选）
   // 通用
   showLineNumbers: false,
   spellCheck: false
@@ -47,10 +51,12 @@ function load() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return { ...DEFAULT_PREFERENCES }
-    return { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) }
+    const merged = { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) }
+    if (!Array.isArray(merged.aiModels)) merged.aiModels = []
+    return merged
   } catch (_) {
     // JSON 损坏 / 隐私模式禁用存储时静默回退，避免整个应用启动失败
-    return { ...DEFAULT_PREFERENCES }
+    return { ...DEFAULT_PREFERENCES, aiModels: [] }
   }
 }
 
@@ -70,9 +76,10 @@ watch(
 )
 
 export function usePreferences() {
-  // 恢复默认：原地写回默认值对象，触发上面的 watch 自动持久化
+  // 恢复默认：原地写回默认值对象，触发上面的 watch 自动持久化。
+  // 深拷贝一份，避免列表项（如 aiModels）被原地增删时污染 DEFAULT_PREFERENCES。
   function resetAll() {
-    Object.assign(prefs, DEFAULT_PREFERENCES)
+    Object.assign(prefs, JSON.parse(JSON.stringify(DEFAULT_PREFERENCES)))
   }
   return { prefs, resetAll }
 }

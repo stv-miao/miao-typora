@@ -114,6 +114,14 @@
       @clear-history="clearHistory"
       />
 
+    <AssistantPanel
+      v-if="prefs.aiEnabled"
+      :ai="ai"
+      :get-context="getAiContext"
+      :apply="applyAiResult"
+      @applied="notify('AI 编辑已应用，可按 Ctrl+Z 撤销', 'success')"
+      />
+
     <button v-if="focusMode" class="exit-focus" @click="toggleFocusMode">退出专注模式 (Esc)</button>
 
     <ContextMenu
@@ -143,9 +151,11 @@ import StatusBar from './components/StatusBar.vue'
 import FindPanel from './components/FindPanel.vue'
 import HelpDialog from './components/HelpDialog.vue'
 import PreferencesDialog from './components/PreferencesDialog.vue'
+import AssistantPanel from './components/AssistantPanel.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import { useEditor } from './composables/useEditor.js'
 import { usePreferences } from './composables/usePreferences.js'
+import { useAi } from './composables/useAi.js'
 import { detectBlockType } from './composables/useBlocks.js'
 import { useVirtualList } from './composables/useVirtualList.js'
 
@@ -163,11 +173,23 @@ const {
   setTheme, undo, redo, toggleFocusMode, toggleTypewriter,
   openFind, closeFind, findNext, findPrev, replaceCurrent, replaceAll,
   copyText, cutText, pasteText, selectAllText, clearInlineFormat,
-  setBlockFormat, insertImage, adjustHeading, showHelp
+  setBlockFormat, insertImage, adjustHeading, applyAiEdit, showHelp, notify
 } = useEditor()
 
 const { prefs, resetAll: resetPreferences } = usePreferences()
+const ai = useAi()
 const prefsVisible = ref(false)
+
+function getAiContext(target) {
+  if (target === 'document') return content.value
+  if (target === 'append') return ''
+  const index = activeIndex.value
+  return index >= 0 && blocks.value[index] ? (blocks.value[index].source || '') : ''
+}
+
+function applyAiResult(target, text) {
+  return applyAiEdit(target, text)
+}
 
 const blockRefs = []
 const sourceMode = ref(false)
@@ -916,8 +938,12 @@ function onKeydown(event) {
     else if (focusMode.value) toggleFocusMode()
     else if (helpVisible.value) helpVisible.value = false
     else if (findPanelVisible.value) closeFind()
+    else if (ai.panelVisible.value) ai.panelVisible.value = false
     return
   }
+
+  // 智能助手面板内的输入框保留原生编辑快捷键（Ctrl+Z / Ctrl+A 等），避免误触发文档撤销
+  if (event.target?.closest?.('.ai-panel')) return
 
   // Typora 无修饰键功能键：F3 查找下一个/上一个，F8 专注，F9 打字机，F11 全屏
   if (!mod && !event.altKey) {
@@ -1008,21 +1034,33 @@ function onKeydown(event) {
 const contextMenuVisible = ref(false)
 const contextMenuPos = ref({ x: 0, y: 0 })
 
-// 禁用系统右键菜单，改为弹出自定义格式/插入菜单（Typora 风格）
+// 全局屏蔽 WebView2 页面级默认右键菜单（刷新 / 另存为 / 打印 / 检查）；
+// 仅在写作区的块上弹出自定义格式/插入菜单（Typora 风格）；
+// input / textarea 内保留浏览器原生编辑菜单（撤销 / 剪切 / 复制 / 粘贴）。
 function onContextMenu(event) {
-  event.preventDefault()
-  // 源码模式下无块概念，不弹自定义菜单
-  if (sourceMode.value) return
-  // 右键落在哪个块上，就让哪个块成为活动块（选区/插入点以它为准）
-  const target = event.target instanceof Element ? event.target.closest('.block') : null
-  if (target) {
-    const index = Number(target.dataset.index)
+  // 表格等组件已自行接管右键时，关闭可能残留的通用右键菜单
+  if (event.defaultPrevented) {
+    contextMenuVisible.value = false
+    return
+  }
+  const el = event.target instanceof Element ? event.target : null
+  const block = el?.closest('.block') || null
+  const inWritingBlock = !sourceMode.value && !!block && !!writingArea.value?.contains(block)
+
+  if (inWritingBlock) {
+    event.preventDefault()
+    // 右键落在哪个块上，就让哪个块成为活动块（选区/插入点以它为准）
+    const index = Number(block.dataset.index)
     if (Number.isInteger(index) && index >= 0 && index !== activeIndex.value) {
       activateBlock(index, 'end')
     }
+    contextMenuPos.value = { x: event.clientX, y: event.clientY }
+    contextMenuVisible.value = true
+    return
   }
-  contextMenuPos.value = { x: event.clientX, y: event.clientY }
-  contextMenuVisible.value = true
+
+  contextMenuVisible.value = false
+  if (!el?.closest('input, textarea')) event.preventDefault()
 }
 
 // 右键菜单命令：复用统一命令分发；菜单项用 mousedown.prevent 保住 textarea 选区

@@ -19,6 +19,7 @@ const sections = [
   { key: 'file', label: '文件' },
   { key: 'editor', label: '编辑器' },
   { key: 'image', label: '图像' },
+  { key: 'assistant', label: '智能助手' },
   { key: 'markdown', label: 'Markdown' },
   { key: 'export', label: '导出' },
   { key: 'appearance', label: '外观' },
@@ -69,8 +70,40 @@ async function chooseImageFolder() {
   }
 }
 
+const showKeyIds = ref(new Set())
+
 function choose(section) {
   active.value = section
+}
+
+function toggleKeyVisibility(id) {
+  const next = new Set(showKeyIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  showKeyIds.value = next
+}
+
+function addAiModel() {
+  const id = 'ai-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+  props.prefs.aiModels.push({ id, name: '', baseUrl: '', modelId: '', apiKey: '' })
+  if (!props.prefs.aiActiveModelId) props.prefs.aiActiveModelId = id
+}
+
+function removeAiModel(id) {
+  const list = props.prefs.aiModels
+  const idx = list.findIndex((m) => m.id === id)
+  if (idx < 0) return
+  list.splice(idx, 1)
+  if (props.prefs.aiActiveModelId === id) {
+    props.prefs.aiActiveModelId = list[0]?.id || ''
+  }
+  const next = new Set(showKeyIds.value)
+  next.delete(id)
+  showKeyIds.value = next
+}
+
+function selectAiModel(id) {
+  props.prefs.aiActiveModelId = id
 }
 </script>
 
@@ -296,6 +329,96 @@ function choose(section) {
             </div>
           </section>
 
+          <!-- 智能助手 -->
+          <section v-else-if="active === 'assistant'" class="pref-section">
+            <h2>智能助手</h2>
+
+            <div class="pref-row">
+              <div class="pref-control full">
+                <label class="pref-check">
+                  <input type="checkbox" v-model="prefs.aiEnabled" />
+                  <span>启用智能助手</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="pref-group ai-group">
+              <h3>AI 模型</h3>
+              <p class="ai-hint">
+                点击「选用」设为当前模型（单选）。接口地址填 OpenAI 兼容的 base URL，例如 DeepSeek 为
+                https://api.deepseek.com/v1；本地 Ollama 可填 http://localhost:11434/v1。
+              </p>
+
+              <div class="ai-table-wrap">
+                <table class="ai-table">
+                  <colgroup>
+                    <col style="width: 52px" />
+                    <col style="width: 20%" />
+                    <col style="width: 30%" />
+                    <col style="width: 18%" />
+                    <col style="width: 22%" />
+                    <col style="width: 56px" />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th>选用</th>
+                      <th>名称</th>
+                      <th>接口地址 (base URL)</th>
+                      <th>模型 ID</th>
+                      <th>API Key</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="m in prefs.aiModels" :key="m.id" :class="{ 'ai-selected': prefs.aiActiveModelId === m.id }">
+                      <td class="ai-center">
+                        <input
+                          type="radio"
+                          name="ai-active-model"
+                          :checked="prefs.aiActiveModelId === m.id"
+                          title="选用此模型"
+                          @change="selectAiModel(m.id)"
+                        />
+                      </td>
+                      <td><input v-model="m.name" class="ai-cell-input" type="text" placeholder="例如 DeepSeek" /></td>
+                      <td><input v-model="m.baseUrl" class="ai-cell-input" type="text" placeholder="https://api.deepseek.com/v1" /></td>
+                      <td><input v-model="m.modelId" class="ai-cell-input" type="text" placeholder="deepseek-chat" /></td>
+                      <td>
+                        <div class="ai-key-cell">
+                          <input
+                            v-model="m.apiKey"
+                            class="ai-cell-input"
+                            :type="showKeyIds.has(m.id) ? 'text' : 'password'"
+                            placeholder="本地模型可留空"
+                            autocomplete="off"
+                          />
+                          <button
+                            class="ai-key-toggle"
+                            type="button"
+                            :title="showKeyIds.has(m.id) ? '隐藏' : '显示'"
+                            @click="toggleKeyVisibility(m.id)"
+                          >{{ showKeyIds.has(m.id) ? '隐' : '显' }}</button>
+                        </div>
+                      </td>
+                      <td class="ai-center">
+                        <button class="ai-del-btn" type="button" title="删除模型" @click="removeAiModel(m.id)">×</button>
+                      </td>
+                    </tr>
+                    <tr v-if="!prefs.aiModels.length">
+                      <td colspan="6" class="ai-empty">还没有 AI 模型，点击下方「添加模型」开始。</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="ai-actions">
+                <button class="pref-btn ai-add-btn" type="button" @click="addAiModel">+ 添加模型</button>
+                <span class="ai-count">共 {{ prefs.aiModels.length }} 个</span>
+              </div>
+              <p class="pref-hint inline">API Key 保存在本机偏好设置中；后续接入模型调用时建议改由系统钥匙串保管。</p>
+            </div>
+          </section>
+
           <!-- 其他占位分类 -->
           <section v-else class="pref-section">
             <h2>{{ sections.find(s => s.key === active)?.label }}</h2>
@@ -472,4 +595,61 @@ function choose(section) {
   color: var(--text-soft);
   cursor: help;
 }
+
+/* 智能助手 */
+.ai-group h3 { margin-bottom: 8px; }
+.ai-hint { margin: 0 0 14px; font-size: 12px; color: var(--text-soft); line-height: 1.7; }
+.ai-table-wrap { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.ai-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+.ai-table th, .ai-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.ai-table thead th { background: var(--bg-soft); color: var(--text-soft); font-weight: 500; }
+.ai-table tbody tr:last-child td { border-bottom: 0; }
+.ai-table tbody tr.ai-selected { background: var(--accent-soft); }
+.ai-center { text-align: center !important; }
+.ai-center input[type='radio'] { accent-color: var(--accent); cursor: pointer; }
+.ai-cell-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+.ai-cell-input:hover { border-color: var(--border); }
+.ai-cell-input:focus { border-color: var(--accent); background: var(--bg); }
+.ai-cell-input::placeholder { color: var(--text-soft); opacity: 0.7; }
+.ai-key-cell { display: flex; align-items: center; gap: 2px; }
+.ai-key-toggle {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px;
+}
+.ai-key-toggle:hover { color: var(--accent); }
+.ai-del-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+.ai-del-btn:hover { color: var(--status-danger, var(--accent)); }
+.ai-empty { padding: 26px 8px !important; text-align: center !important; color: var(--text-soft); }
+.ai-actions { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.ai-add-btn { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.ai-count { font-size: 12px; color: var(--text-soft); }
 </style>

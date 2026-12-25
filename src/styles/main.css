@@ -176,8 +176,9 @@ button {
   padding: 7px 12px;
   border: 1px solid var(--border);
   text-align: left;
-  /* 空单元格也要保持与有内容行一致的行高，避免插入空行后行高塌陷 */
-  height: 2.2em;
+  /* 行高恰好等于单行文本高度（line-height + 上下 padding + border），
+     使空单元格与单行文本单元格、渲染态与编辑态高度一致，点击编辑不跳动 */
+  height: calc(1.85em + 16px);
   box-sizing: border-box;
 }
 .markdown-body th { background: var(--bg-soft); font-weight: 600; }

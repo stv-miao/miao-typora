@@ -46,6 +46,11 @@ const listRef = ref(null)
 // 浅响应式：输入期间不让 Vue 重写 contenteditable 的 textContent，避免光标被顶到开头
 const tableState = shallowRef(null)
 const tableVersion = ref(0)
+// 结构变更（插入/删除/移动行列）后 <table :key="tableVersion"> 要到下一帧才重建，
+// 期间旧单元格失焦触发的 commitTable 会用陈旧 DOM 的行索引读回内容，覆盖刚改好的
+// tableState（表现为插入空行带入当前行内容、行内容错位）。与 suppressListCommit 同理，
+// 操作期间暂时屏蔽，focusCell 完成聚焦后再复位。
+let suppressTableCommit = false
 // 列宽权重（分隔行 '-' 数量）。拖拽期间先改本地数组，松手时写回源码。
 const tableWidths = ref([])
 let dragWidths = null
@@ -310,8 +315,10 @@ function selectInContentEditable(el, start, end) {
 function focusCell(ri, ci, offset = null) {
   nextTick(() => {
     const cell = tableRef.value?.querySelector(`[data-cell="${ri}-${ci}"]`)
-    if (!cell) return
+    if (!cell) { suppressTableCommit = false; return }
     cell.focus({ preventScroll: true })
+    // 旧单元格 blur 已在 focus() 内同步触发并被屏蔽，此处可以恢复提交
+    suppressTableCommit = false
     if (offset == null) {
       const range = document.createRange()
       range.selectNodeContents(cell)
@@ -572,6 +579,7 @@ function commitSource() {
 }
 
 function commitTable() {
+  if (suppressTableCommit) return
   readTableFromDom()
   commitSource()
 }
@@ -585,38 +593,211 @@ function addRow() {
   commitSource()
 }
 
-function addCol() {
-  const table = tableState.value
-  if (!table) return
-  readTableFromDom()
-  table.header.push(`列${table.header.length + 1}`)
-  table.aligns.push('left')
-  ;(table.widths || (table.widths = [])).push(6)
-  table.rows.forEach((row) => row.push(''))
-  tableVersion.value++
-  commitSource()
+// ===== 表格右键菜单（Typora 风格：按右键所在单元格定位行/列） =====
+const tableMenu = ref(null)
+const TABLE_MENU_W = 200
+const TABLE_MENU_H = 372
+
+const tableMenuStyle = computed(() => {
+  const m = tableMenu.value
+  if (!m) return {}
+  return {
+    left: `${Math.max(4, Math.min(m.x, window.innerWidth - TABLE_MENU_W - 4))}px`,
+    top: `${Math.max(4, Math.min(m.y, window.innerHeight - TABLE_MENU_H - 4))}px`
+  }
+})
+
+const tableMenuItems = computed(() => {
+  const m = tableMenu.value
+  if (!m) return []
+  const t = tableState.value
+  const cols = t?.header?.length || 0
+  const rows = t?.rows?.length || 0
+  const { ri, ci } = m
+  return [
+    { cmd: 'rowAbove', label: '上方插入行', disabled: ri === -1 },
+    { cmd: 'rowBelow', label: '下方插入行' },
+    { cmd: 'colLeft', label: '左侧插入列' },
+    { cmd: 'colRight', label: '右侧插入列' },
+    { sep: true },
+    { cmd: 'rowUp', label: '上移该行', disabled: ri <= 0 },
+    { cmd: 'rowDown', label: '下移该行', disabled: ri < 0 || ri >= rows - 1 },
+    { cmd: 'colLeftMove', label: '左移该列', disabled: ci <= 0 },
+    { cmd: 'colRightMove', label: '右移该列', disabled: ci >= cols - 1 },
+    { sep: true },
+    { cmd: 'deleteRow', label: '删除该行', disabled: ri < 0 || rows === 0 },
+    { cmd: 'deleteCol', label: '删除该列', disabled: cols <= 1 }
+  ]
+})
+
+function ensureTableState() {
+  if (!props.active || !tableState.value) initTable()
+  else readTableFromDom()
+  return tableState.value
 }
 
-function removeRow() {
-  const table = tableState.value
-  if (!table || !table.rows.length) return
-  readTableFromDom()
-  table.rows.pop()
-  tableVersion.value++
-  commitSource()
+function onTableContextMenu(event) {
+  if (!isTable.value) return
+  // 标记已由表格菜单接管，App.vue 的全局 onContextMenu 见 defaultPrevented 会跳过
+  event.preventDefault()
+  const target = event.target instanceof Element ? event.target : null
+  let ri = -1
+  let ci = 0
+  const cell = target?.closest('[data-cell]')
+  if (cell && tableRef.value?.contains(cell)) {
+    // 编辑态 data-cell 形如 "-1-0"（表头）或 "2-1"（数据行）
+    const key = cell.dataset.cell
+    const last = key.lastIndexOf('-')
+    ri = Number(key.slice(0, last))
+    ci = Number(key.slice(last + 1))
+  } else {
+    // 渲染态：从 <td>/<th> 在行与表体中的下标推断
+    const td = target?.closest('td, th')
+    const tableEl = td?.closest('table')
+    if (td && tableEl) {
+      ci = td.parentElement ? Array.from(td.parentElement.children).indexOf(td) : 0
+      const bodyIdx = Array.from(tableEl.querySelectorAll('tbody tr')).indexOf(td.closest('tr'))
+      ri = bodyIdx >= 0 ? bodyIdx : -1
+    }
+  }
+  if (!Number.isInteger(ri) || !Number.isInteger(ci)) { ri = -1; ci = 0 }
+  ensureTableState()
+  tableMenu.value = { x: event.clientX, y: event.clientY, ri, ci }
 }
 
-function removeCol() {
+function insertColumnAt(at) {
   const table = tableState.value
-  if (!table || table.header.length <= 1) return
-  readTableFromDom()
-  table.header.pop()
-  table.aligns.pop()
-  if (table.widths?.length > 1) table.widths.pop()
-  table.rows.forEach((row) => row.pop())
+  table.header.splice(at, 0, `列${table.header.length + 1}`)
+  table.aligns.splice(at, 0, 'left')
+  if (!table.widths) table.widths = table.header.map(() => 6)
+  else table.widths.splice(at, 0, 6)
+  table.rows.forEach((row) => {
+    while (row.length < at) row.push('')
+    row.splice(at, 0, '')
+  })
+}
+
+function swapColumns(table, a, b) {
+  ;[table.header[a], table.header[b]] = [table.header[b], table.header[a]]
+  ;[table.aligns[a], table.aligns[b]] = [table.aligns[b], table.aligns[a]]
+  if (table.widths) [table.widths[a], table.widths[b]] = [table.widths[b], table.widths[a]]
+  table.rows.forEach((row) => { [row[a], row[b]] = [row[b], row[a]] })
+}
+
+function runTableMenu(cmd) {
+  const menu = tableMenu.value
+  tableMenu.value = null
+  if (!menu) return
+  suppressTableCommit = true
+  const table = ensureTableState()
+  const { ri, ci } = menu
+  const cols = table.header.length
+  const emptyRow = () => table.header.map(() => '')
+  let nextFocus = null
+
+  switch (cmd) {
+    case 'rowAbove':
+      if (ri >= 0) {
+        table.rows.splice(ri, 0, emptyRow())
+        nextFocus = [ri, ci]
+      }
+      break
+    case 'rowBelow': {
+      const at = ri === -1 ? 0 : ri + 1
+      table.rows.splice(at, 0, emptyRow())
+      nextFocus = [at, ci]
+      break
+    }
+    case 'colLeft':
+      insertColumnAt(ci)
+      nextFocus = [ri, ci]
+      break
+    case 'colRight':
+      insertColumnAt(ci + 1)
+      nextFocus = [ri, ci + 1]
+      break
+    case 'rowUp':
+      if (ri > 0) {
+        const [row] = table.rows.splice(ri, 1)
+        table.rows.splice(ri - 1, 0, row)
+        nextFocus = [ri - 1, ci]
+      }
+      break
+    case 'rowDown':
+      if (ri >= 0 && ri < table.rows.length - 1) {
+        const [row] = table.rows.splice(ri, 1)
+        table.rows.splice(ri + 1, 0, row)
+        nextFocus = [ri + 1, ci]
+      }
+      break
+    case 'colLeftMove':
+      if (ci > 0) {
+        swapColumns(table, ci - 1, ci)
+        nextFocus = [ri, ci - 1]
+      }
+      break
+    case 'colRightMove':
+      if (ci < cols - 1) {
+        swapColumns(table, ci, ci + 1)
+        nextFocus = [ri, ci + 1]
+      }
+      break
+    case 'deleteRow':
+      if (ri >= 0 && ri < table.rows.length) {
+        table.rows.splice(ri, 1)
+        nextFocus = [Math.min(ri, table.rows.length - 1), ci]
+      }
+      break
+    case 'deleteCol':
+      if (cols > 1 && ci >= 0 && ci < cols) {
+        table.header.splice(ci, 1)
+        table.aligns.splice(ci, 1)
+        if (table.widths?.length > ci) table.widths.splice(ci, 1)
+        table.rows.forEach((row) => row.splice(ci, 1))
+        nextFocus = [ri, Math.min(ci, table.header.length - 1)]
+      }
+      break
+  }
+
+  tableWidths.value = (table.widths || []).slice()
   tableVersion.value++
   commitSource()
+  const wasActive = props.active
+  if (!wasActive) emit('activate', props.index)
+  const applyFocus = () => {
+    if (nextFocus && nextFocus[0] >= 0 && nextFocus[0] < table.rows.length) {
+      focusCell(nextFocus[0], nextFocus[1])
+    } else {
+      suppressTableCommit = false
+    }
+  }
+  // 渲染态执行菜单操作后，active 与表格 DOM 都要等下一帧才就绪
+  if (wasActive) applyFocus()
+  else nextTick(applyFocus)
 }
+
+function onTableMenuDocMousedown(event) {
+  if (!tableMenu.value || event.button !== 0) return
+  if (event.target instanceof Element && event.target.closest('.table-context-menu')) return
+  tableMenu.value = null
+}
+
+function onTableMenuKeydown(event) {
+  if (!tableMenu.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  tableMenu.value = null
+}
+
+watch(tableMenu, (menu) => {
+  if (menu) {
+    document.addEventListener('mousedown', onTableMenuDocMousedown, true)
+    document.addEventListener('keydown', onTableMenuKeydown, true)
+  } else {
+    document.removeEventListener('mousedown', onTableMenuDocMousedown, true)
+    document.removeEventListener('keydown', onTableMenuKeydown, true)
+  }
+})
 
 // 删除整个表格块（复用父级的 backspace-empty：删除块并把焦点交还给相邻块）
 function deleteTable(event) {
@@ -1187,6 +1368,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocumentClick)
+  document.removeEventListener('mousedown', onTableMenuDocMousedown, true)
+  document.removeEventListener('keydown', onTableMenuKeydown, true)
   heightObserver?.disconnect()
   heightObserver = null
 })
@@ -1262,6 +1445,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
     :class="[`block-${block.type}`, { active }]"
     :data-index="index"
     @click="onBlockClick"
+    @contextmenu="onTableContextMenu"
   >
     <button
       v-if="isTable"
@@ -1382,7 +1566,12 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
       </div>
     </template>
 
-    <div v-else-if="active && isTable" ref="tableRef" class="table-editor">
+    <div
+      v-else-if="active && isTable"
+      ref="tableRef"
+      class="table-editor"
+      title="Tab 切换单元格 · Enter 新增行 · 右键菜单操作行列 · Esc 完成"
+    >
       <table :key="tableVersion">
         <colgroup v-if="tableWidths.length">
           <col v-for="(w, ci) in tableWidths" :key="ci" :style="{ width: (w / tableWidths.reduce((a,b)=>a+b,0) * 100).toFixed(2) + '%' }" />
@@ -1422,13 +1611,6 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
           </tr>
         </tbody>
       </table>
-      <div class="table-toolbar">
-        <button @mousedown.prevent @click="addRow">+ 行</button>
-        <button @mousedown.prevent @click="addCol">+ 列</button>
-        <button @mousedown.prevent @click="removeRow">- 行</button>
-        <button @mousedown.prevent @click="removeCol">- 列</button>
-        <span class="table-hint">Tab 切换单元格 · Enter 新增行 · Esc 完成</span>
-      </div>
     </div>
 
     <div v-else-if="isList" ref="listRef" class="list-editor">
@@ -1460,6 +1642,26 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
       @mousedown="onRenderedTableMouseDown"
       @mousemove="onRenderedTableMouseMove"
     ></div>
+
+    <Teleport to="body">
+      <div
+        v-if="tableMenu"
+        class="table-context-menu"
+        :style="tableMenuStyle"
+        @contextmenu.prevent
+      >
+        <template v-for="(item, idx) in tableMenuItems" :key="idx">
+          <div v-if="item.sep" class="tcm-sep"></div>
+          <button
+            v-else
+            class="tcm-item"
+            :disabled="item.disabled"
+            @mousedown.prevent
+            @click="runTableMenu(item.cmd)"
+          >{{ item.label }}</button>
+        </template>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -1820,16 +2022,22 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
   border-color: #c0392b;
 }
 
-/* Typora-style visual table editor */
+/* Typora-style visual table editor：编辑态与渲染态视觉一致，点击不跳样式、无蓝框 */
+.block-table:hover::before,
+.block-table.active::before { display: none; }
 .table-editor {
-  margin: 0.4em 0;
-  padding: 8px;
-  border: 1px solid var(--accent);
-  border-radius: 5px;
-  background: var(--bg-soft);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 16px;
+  line-height: 1.85;
+  word-wrap: break-word;
 }
 .table-editor table {
   width: 100%;
+  margin: 0.4em 0;
   table-layout: fixed;
   border-collapse: collapse;
   font-size: 0.94em;
@@ -1852,43 +2060,46 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
 }
 .table-editor th,
 .table-editor td {
-  min-width: 60px;
-  height: 1.8em;
-  padding: 6px 10px;
+  height: calc(1.85em + 16px);
+  padding: 7px 12px;
   border: 1px solid var(--border);
-  background: var(--bg);
-  line-height: 1.6;
+  text-align: left;
+  box-sizing: border-box;
 }
-.table-editor th {
-  background: var(--bg-active);
-  font-weight: 600;
-}
+.table-editor th { background: var(--bg-soft); font-weight: 600; }
+.table-editor tbody tr:nth-child(even) td { background: var(--bg-soft); }
+/* 编辑单元格只保留文字光标，不再出现蓝色描边或底色变化 */
 .table-editor [contenteditable]:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  outline: 0;
+}
+/* 表格右键菜单（Teleport 到 body，避免被写作区 overflow 裁剪） */
+.table-context-menu {
+  position: fixed;
+  z-index: 4200;
+  width: 200px;
+  padding: 5px;
   background: var(--bg);
-}
-.table-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-}
-.table-toolbar button {
-  padding: 2px 9px;
   border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  user-select: none;
+}
+.tcm-item {
+  display: block;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
   color: var(--text);
-  font-size: 11px;
+  font-size: 12px;
+  text-align: left;
   cursor: pointer;
 }
-.table-toolbar button:hover { border-color: var(--accent); color: var(--accent); }
-.table-hint {
-  margin-left: auto;
-  color: var(--text-soft);
-  font-size: 11px;
-}
+.tcm-item:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+.tcm-item:disabled { opacity: 0.4; cursor: not-allowed; }
+.tcm-sep { height: 1px; margin: 4px 6px; background: var(--border); }
 
 /* 列表：始终用同一套渲染，点击只让单行可编辑，整块外观不变、不显示激活蓝条 */
 .block-list.active::before { display: none; }

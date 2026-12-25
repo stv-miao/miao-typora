@@ -2,8 +2,9 @@
 /**
  * Typora 风格右键菜单：宫格展示行内格式 + 列表展示插入项。
  * 位置在 computed 里做「贴边翻转」，避免菜单在窗口边缘溢出。
- * 外部点击 / Esc / 页面滚动都会关闭菜单；菜单项的 mousedown.prevent 同样是为了
- * 保住 textarea 选区，让「右键加粗选中文字」可用。
+ * 外部点击 / Esc 会关闭菜单；不再监听全局滚动，避免右键切换活动块时
+ * 块高度变化触发的滚动把刚弹出的菜单瞬间关掉。
+ * 菜单项的 mousedown.prevent 同样是为了保住 textarea 选区，让「右键加粗选中文字」可用。
  */
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 
@@ -48,7 +49,7 @@ function run(cmd) {
 }
 
 function onDocMousedown(event) {
-  if (!props.visible) return
+  if (!props.visible || event.button !== 0) return
   if (rootRef.value && rootRef.value.contains(event.target)) return
   emit('close')
 }
@@ -60,19 +61,13 @@ function onKeydown(event) {
   emit('close')
 }
 
-function onScroll() {
-  if (props.visible) emit('close')
-}
-
 onMounted(() => {
   document.addEventListener('mousedown', onDocMousedown, true)
   document.addEventListener('keydown', onKeydown, true)
-  document.addEventListener('scroll', onScroll, true)
 })
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onDocMousedown, true)
   document.removeEventListener('keydown', onKeydown, true)
-  document.removeEventListener('scroll', onScroll, true)
 })
 </script>
 
