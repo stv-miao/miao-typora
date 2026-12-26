@@ -133,6 +133,8 @@ function applyResult() {
   if (props.apply(target.value, output.value)) {
     emit('applied')
     clear()
+    clearAttachments()
+    attachmentError.value = ''
   }
 }
 
@@ -181,32 +183,46 @@ async function copyResult() {
           <option value="document">整篇文档</option>
           <option value="append">追加到文末</option>
         </select>
-        <button class="ai-upload-btn" :disabled="loading" title="上传参考文件供 AI 分析" aria-label="上传文件" @click="chooseFiles">
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-            <path d="M8 11V2.5M8 2.5L4.8 5.7M8 2.5l3.2 3.2M2.5 10.5v2.2c0 .5.4.8.8.8h9.4c.4 0 .8-.3.8-.8v-2.2"
-              fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </button>
       </div>
 
-      <div v-if="attachments.length" class="ai-attachments">
-        <div class="ai-attachments-head">
-          <span>参考文件（{{ attachments.length }}）</span>
-          <button class="ai-text-btn" @click="clearAttachments">清空附件</button>
+      <!-- 附件区固定一行高度：标题 + 带边框底色的上传/附件行 + 末尾清空图标，上传不撑高 -->
+      <div class="ai-attachments">
+        <span class="ai-attachments-label">分析文件</span>
+        <div class="ai-attachments-box">
+          <button class="ai-upload-btn" :disabled="loading" title="上传参考文件供 AI 分析" aria-label="上传文件" @click="chooseFiles">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M8 11V2.5M8 2.5L4.8 5.7M8 2.5l3.2 3.2M2.5 10.5v2.2c0 .5.4.8.8.8h9.4c.4 0 .8-.3.8-.8v-2.2"
+                fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div class="ai-attachment-inline">
+            <span v-if="attachmentError" class="ai-attachment-error" :title="attachmentError">{{ attachmentError }}</span>
+            <span
+              v-for="a in attachments"
+              :key="a.id"
+              class="ai-attachment-chip"
+              :title="(a.kind === 'image' ? '图片附件需模型支持视觉能力；' : '') + (a.note || a.name)"
+            >
+              <span class="ai-attachment-kind">{{ a.kind === 'image' ? 'IMG' : 'TXT' }}</span>
+              <span class="ai-attachment-name">{{ a.name }}</span>
+              <span class="ai-attachment-size">{{ formatSize(a.size) }}</span>
+              <button class="ai-attachment-remove" title="移除" @click="removeAttachment(a.id)">×</button>
+            </span>
+          </div>
+          <button
+            class="ai-attachment-clear-btn"
+            :disabled="!attachments.length || loading"
+            title="清空附件"
+            aria-label="清空附件"
+            @click="clearAttachments(); attachmentError = ''"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M4.5 4.5l.6 8.2c0 .5.4.8.9.8h3.9c.5 0 .9-.3.9-.8l.6-8.2M6.8 7v4M9.2 7v4"
+                fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
         </div>
-        <div class="ai-attachment-list">
-          <span v-for="a in attachments" :key="a.id" class="ai-attachment-chip" :title="a.note || a.name">
-            <span class="ai-attachment-kind">{{ a.kind === 'image' ? 'IMG' : 'TXT' }}</span>
-            <span class="ai-attachment-name">{{ a.name }}</span>
-            <span class="ai-attachment-size">{{ formatSize(a.size) }}</span>
-            <button class="ai-attachment-remove" title="移除" @click="removeAttachment(a.id)">×</button>
-          </span>
-        </div>
-        <p v-if="attachments.some((a) => a.kind === 'image')" class="ai-hint">
-          图片附件需模型支持视觉能力；文本类文件（含 Markdown/代码/CSV）会直接作为参考内容发送。
-        </p>
       </div>
-      <p v-if="attachmentError" class="ai-hint ai-hint-warn">{{ attachmentError }}</p>
 
       <textarea
         v-model="prompt"
@@ -352,26 +368,67 @@ async function copyResult() {
 .ai-upload-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .ai-attachments {
+  flex: 0 0 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-attachments-label { flex: 0 0 auto; font-size: 12px; color: var(--text); white-space: nowrap; }
+.ai-attachments-box {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 0 3px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg-soft);
-  padding: 8px 10px;
 }
-.ai-attachments-head {
+.ai-upload-btn { flex: 0 0 24px; width: 24px; height: 24px; }
+.ai-attachment-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text-soft);
+  cursor: pointer;
+}
+.ai-attachment-clear-btn:not(:disabled):hover { border-color: var(--status-danger, var(--accent)); color: var(--status-danger, var(--accent)); }
+.ai-attachment-clear-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.ai-attachment-inline {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--text-soft);
-  margin-bottom: 6px;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
 }
-.ai-attachment-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-attachment-error {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--status-danger, var(--accent));
+}
 .ai-attachment-chip {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 100%;
-  padding: 3px 6px;
+  padding: 2px 6px;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--bg);
@@ -386,7 +443,7 @@ async function copyResult() {
   font-size: 9px;
   font-weight: 600;
 }
-.ai-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.ai-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
 .ai-attachment-size { color: var(--text-soft); font-size: 10px; }
 .ai-attachment-remove {
   border: 0;
