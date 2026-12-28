@@ -118,6 +118,61 @@ export const CODE_LANGUAGES = [
 ]
 
 /**
+ * 识别「围栏代码块起始行」：用户在段落里输入 ```java / ```rust / ~~~py 后回车时，
+ * 用它判断是否应把当前段落就地转成代码块。
+ * 仅当整段文本（去掉首尾空白）只有一个围栏标记时命中，返回 { fence, lang }；
+ * 其中 lang 会按常见别名归一化到 CODE_LANGUAGES 的写法（如 js→javascript、py→python），
+ * 未收录的语言保留小写原样，交给 markdown 围栏原样记录。
+ */
+const CODE_LANG_ALIASES = {
+  js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  ts: 'typescript', tsx: 'typescript',
+  py: 'python', rb: 'ruby', rs: 'rust', kt: 'kotlin', kts: 'kotlin',
+  sh: 'bash', zsh: 'bash', cs: 'csharp', 'c#': 'csharp', 'c++': 'cpp',
+  yml: 'yaml', md: 'markdown', toml: 'ini', txt: 'text', golang: 'go', patch: 'diff'
+}
+
+/** 语言标识归一化：常见别名转成 CODE_LANGUAGES 的正式写法，其余保留小写。 */
+export function normalizeCodeLang(lang) {
+  const raw = String(lang || '').trim().toLowerCase()
+  return CODE_LANG_ALIASES[raw] || raw
+}
+
+export function parseFenceStart(text) {
+  const match = (text || '').trim().match(/^(`{3,}|~{3,})\s*([A-Za-z0-9_+#.-]*)$/)
+  if (!match) return null
+  return { fence: match[1], lang: normalizeCodeLang(match[2]) }
+}
+
+/**
+ * 语言自动补全候选：段落里输入 ```ja 时弹出 Typora 风格的候选列表。
+ * 排序：完全匹配 > 别名完全匹配 > 前缀匹配 > 包含匹配；别名（js/py/c++ 等）命中时
+ * 映射到正式语言名并去重。空查询返回空数组（只敲 ``` 时不急着弹大列表）。
+ */
+export function suggestCodeLanguages(query) {
+  const q = String(query || '').trim().toLowerCase()
+  if (!q) return []
+  const entries = []
+  for (const lang of CODE_LANGUAGES) entries.push({ lang, key: lang })
+  for (const [alias, lang] of Object.entries(CODE_LANG_ALIASES)) entries.push({ lang, key: alias })
+  // 排序权重：0 完全匹配（含别名命中） > 1 前缀匹配 > 2 包含匹配（仅查询 ≥2 字符时启用，避免单字符时列表过长）
+  const ranked = []
+  for (const { lang, key } of entries) {
+    let rank = -1
+    if (key === q) rank = 0
+    else if (key.startsWith(q)) rank = 1
+    else if (q.length >= 2 && key.includes(q)) rank = 2
+    if (rank >= 0) ranked.push({ lang, rank })
+  }
+  ranked.sort((a, b) => a.rank - b.rank || a.lang.length - b.lang.length || a.lang.localeCompare(b.lang))
+  const result = []
+  for (const { lang } of ranked) {
+    if (!result.includes(lang)) result.push(lang)
+  }
+  return result
+}
+
+/**
  * 拆解代码块的 source（形如 "```js\ncode\n```"）为 { fence, lang, code }。
  * fence 保留原始反引号/波浪线长度；结尾围栏按 fence[0] 判断并剥离，
  * 这样编辑态 textarea 里只呈现纯代码，输入后再原样拼回。
@@ -660,6 +715,21 @@ export function parseTable(source) {
   }
 }
 
+/**
+ * 生成用于插入空表格的 Markdown 源码：cols 列 × rows 行内容（表头另占一行）。
+ * 单元格全部留空（与 Typora「插入表格」一致，可直接 Tab 进入逐格填写）；
+ * 列/行数由调用方保证已钳制到安全范围。
+ */
+export function createTableSource(rows, cols) {
+  const line = (cells) => `| ${cells.join(' | ')} |`
+  const emptyLine = () => line(Array.from({ length: cols }, () => ''))
+  return [
+    emptyLine(),
+    line(Array.from({ length: cols }, () => '---')),
+    ...Array.from({ length: rows }, emptyLine)
+  ].join('\n')
+}
+
 /** parseTable 的逆运算：结构化表格 -> Markdown，单元格里的 | 转义为 \| 防止破坏列结构。 */
 export function serializeTable(table) {
   const { header, aligns, rows, widths } = table
@@ -673,4 +743,76 @@ export function serializeTable(table) {
   })
   const line = (cells) => `| ${cells.map((c) => String(c ?? '').replace(/\|/g, '\\|')).join(' | ')} |`
   return [line(header), line(sep), ...rows.map(line)].join('\n')
+}
+
+/**
+ * 把剪贴板里的表格文本解析为二维数组（第一行视为表头）。
+ * 支持常见来源：从本应用表格 / Excel 复制的制表符分隔文本（TSV）、
+ * 富文本复制附带的 Markdown 表格（| a | b |），以及用连续空格对齐的纯文本表格。
+ * 解析失败返回 null，调用方按普通文本粘贴，避免误伤普通段落。
+ */
+export function parseTableText(text) {
+  const raw = String(text ?? '').replace(/\r\n?/g, '\n')
+  const lines = raw.split('\n').filter((l) => l.trim()).map((l) => l.replace(/\s+$/, ''))
+  if (!lines.length) return null
+
+  const padRows = (rows) => {
+    const cols = Math.max(...rows.map((r) => r.length))
+    if (cols < 2) return null
+    return rows.map((r) => {
+      const next = r.slice()
+      while (next.length < cols) next.push('')
+      return next
+    })
+  }
+
+  // 1) Markdown 表格文本：去掉 | --- | 分隔行后按管道符切分
+  if (lines.every((l) => /^\s*\|.*\|\s*$/.test(l))) {
+    const rows = lines
+      .map((l) => l.trim().slice(1, -1).split(/(?<!\\)\|/).map((c) =>
+        c.replace(/\\\|/g, '|').replace(/<br\s*\/?>/gi, '\n').trim()))
+      .filter((r) => !r.every((c) => /^:?-{1,}:?$/.test(c)))
+    return padRows(rows)
+  }
+
+  // 2) TSV：浏览器/Excel 复制表格单元格时的标准纯文本格式
+  if (lines.some((l) => l.includes('\t'))) {
+    return padRows(lines.map((l) => l.split('\t').map((c) => c.trim())))
+  }
+
+  // 3) 连续空格对齐的文本表格：要求至少两行且每行列数一致，避免把普通多行文本误判成表格
+  if (lines.length >= 2) {
+    const rows = lines.map((l) => l.trim().split(/\s{2,}/).map((c) => c.trim()))
+    const cols = rows[0].length
+    if (cols >= 2 && rows.every((r) => r.length === cols)) return padRows(rows)
+  }
+  return null
+}
+
+/**
+ * 用二维数组生成 Markdown 表格源码（第一行作表头，列数按最长行补齐）。
+ * 单元格里的换行写成 <br>（与表格编辑器保持一致），竖线由 serializeTable 转义。
+ * 列宽权重按内容长度估算，避免粘贴后每列被平均分配得很窄。
+ */
+export function tableSourceFromData(rows) {
+  if (!Array.isArray(rows) || !rows.length) return ''
+  const safeRows = rows.slice(0, 2000).map((r) => (Array.isArray(r) ? r.slice(0, 50) : [r]))
+  const cols = Math.max(...safeRows.map((r) => r.length))
+  if (!cols) return ''
+  const norm = safeRows.map((r) => Array.from({ length: cols }, (_, i) => {
+    const cell = String(r[i] ?? '').replace(/\r\n?/g, '\n').trim()
+    return cell.replace(/\n/g, '<br>')
+  }))
+  const header = norm[0]
+  const body = norm.slice(1)
+  const widths = Array.from({ length: cols }, (_, i) => {
+    const longest = Math.max(header[i].length, ...body.map((r) => r[i].length), 3)
+    return Math.max(3, Math.min(24, longest + 2))
+  })
+  return serializeTable({
+    header,
+    aligns: Array.from({ length: cols }, () => 'left'),
+    widths,
+    rows: body
+  })
 }

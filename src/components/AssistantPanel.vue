@@ -455,8 +455,6 @@ async function copyResult() {
   padding: 0 1px;
 }
 .ai-attachment-remove:hover { color: var(--status-danger, var(--accent)); }
-.ai-hint { margin: 6px 0 0; font-size: 11px; color: var(--text-soft); line-height: 1.5; }
-.ai-hint-warn { margin: 0; color: var(--status-danger, var(--accent)); }
 
 .ai-prompt {
   width: 100%;

@@ -124,8 +124,18 @@ function toggleAll() {
       </div>
       <div class="list">
         <div v-if="!files.length" class="empty">
-          <p>尚未打开文件夹</p>
-          <span>点击上方 ··· 选择包含 Markdown 文件的目录</span>
+          <template v-if="!folderPath">
+            <p>尚未打开文件夹</p>
+            <span>点击上方 ··· 选择包含 Markdown 文件的目录，或直接打开一个 Markdown 文件</span>
+          </template>
+          <template v-else-if="searchQuery.trim()">
+            <p>没有匹配的 Markdown 文件</p>
+            <span>换个关键词试试，或清空搜索框</span>
+          </template>
+          <template v-else>
+            <p>目录下没有 Markdown 文件</p>
+            <span>点击上方 ··· 选择其他目录</span>
+          </template>
         </div>
         <button
           v-for="file in files"
@@ -194,7 +204,7 @@ function toggleAll() {
   height: 40px;
   flex: 0 0 40px;
   padding: 0 10px;
-  gap: 16px;
+  gap: 28px;
   border-bottom: 1px solid var(--border);
 }
 .tabs button {

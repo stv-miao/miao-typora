@@ -228,6 +228,15 @@ function selectAiModel(id) {
                 </select>
               </div>
             </div>
+            <div class="pref-row">
+              <label class="pref-label">标签页模式</label>
+              <div class="pref-control">
+                <label class="pref-check">
+                  <input type="checkbox" v-model="prefs.tabMode" />
+                  <span>在同一个窗口内以标签页打开多个文件</span>
+                </label>
+              </div>
+            </div>
             <p class="pref-hint">设置你的启动方式与常规编辑习惯。</p>
           </section>
 

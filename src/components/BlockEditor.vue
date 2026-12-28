@@ -20,7 +20,8 @@ import {
   renderBlockSource, parseCodeSource, highlightCode, CODE_LANGUAGES,
   parseTable, serializeTable, toEditableText, fromEditableText,
   getHeadingLevel, parseListLines, serializeListLines, listMarkerAt, renderInlineText, htmlToMarkdown,
-  visibleOffsetToSource, parseImageSource
+  visibleOffsetToSource, parseImageSource, parseFenceStart, suggestCodeLanguages,
+  parseTableText
 } from '../composables/useBlocks.js'
 
 const props = defineProps({
@@ -31,8 +32,8 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
-  'activate', 'deactivate', 'update-source', 'enter', 'split-block',
-  'backspace-empty', 'move', 'escape', 'caret', 'measure'
+  'activate', 'deactivate', 'update-source', 'enter', 'enter-code', 'split-block',
+  'backspace-empty', 'move', 'escape', 'caret', 'measure', 'paste-table'
 ])
 
 const inputRef = ref(null)
@@ -104,6 +105,57 @@ const filteredLangs = computed(() => {
 function closeLangMenu() {
   langMenuOpen.value = false
   langSearch.value = ''
+}
+
+// ===== 围栏语言自动补全（Typora 风格：段落里输入 ```ja 弹出候选，回车确认转代码块） =====
+// 仅当激活的是段落块、且整段可编辑文本为「围栏 + 非空语言前缀」时出现；
+// 只敲 ``` 不弹列表，也不立即转代码块（见 useEditor.updateBlockSource 的未闭合围栏保护）。
+const fenceQuery = computed(() => {
+  if (!props.active || props.block.type !== 'paragraph') return null
+  const match = (editableText.value || '').trim().match(/^(`{3,}|~{3,})\s*([A-Za-z0-9_+#.-]+)$/)
+  return match ? match[2] : null
+})
+const langSuggestions = computed(() => (fenceQuery.value ? suggestCodeLanguages(fenceQuery.value) : []))
+const langSuggestIndex = ref(0)
+const langSuggestDismissed = ref(false)
+const showLangSuggest = computed(() =>
+  fenceQuery.value != null && !langSuggestDismissed.value && langSuggestions.value.length > 0
+)
+const langPopLeft = ref(4)
+const langPopRef = ref(null)
+
+// 查询变化时回到第一项并重新允许弹出（此前按 Esc 关闭过也只是临时关闭）
+watch(fenceQuery, () => {
+  langSuggestIndex.value = 0
+  langSuggestDismissed.value = false
+})
+watch(langSuggestions, (list) => {
+  if (langSuggestIndex.value >= list.length) langSuggestIndex.value = 0
+})
+// 弹窗出现/查询变化时，按围栏文本宽度把弹窗贴到光标右侧下方
+watch([fenceQuery, showLangSuggest], async ([, visible]) => {
+  if (!visible) return
+  await nextTick()
+  const el = inputRef.value
+  if (!el) return
+  const cs = window.getComputedStyle(el)
+  const text = (el.value || '').slice(0, el.selectionStart ?? el.value.length)
+  const ctx = document.createElement('canvas').getContext('2d')
+  if (!ctx) return
+  ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+  const width = ctx.measureText(text).width
+  langPopLeft.value = Math.max(4, Math.min(Math.round(width) + 2, Math.max(4, el.clientWidth - 170)))
+})
+// 键盘移动高亮项时把该项滚进可视区
+watch(langSuggestIndex, async () => {
+  await nextTick()
+  langPopRef.value?.querySelector('.fence-lang-item.selected')?.scrollIntoView({ block: 'nearest' })
+})
+
+function applyLangSuggestion(lang) {
+  const fenceInfo = parseFenceStart(editableText.value)
+  if (!fenceInfo) return
+  emit('enter-code', { index: props.index, fence: fenceInfo.fence, lang: lang || fenceInfo.lang })
 }
 
 function toggleLangMenu() {
@@ -423,6 +475,103 @@ function onCompositionEnd(event) {
   reportCaret()
 }
 
+// ===== 剪贴板表格识别 =====
+// 从表格里选中若干单元格复制，剪贴板里通常是「HTML 表格 + TSV 文本」。
+// 如果直接按普通多行文本粘贴进段落，离开编辑后会被渲染逻辑压成一行；
+// 这里统一解析回二维数组，交给表格块或表格单元格按结构粘贴。
+function tableRowsFromHtml(html) {
+  if (!html || !/<table[\s>]/i.test(html)) return null
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    const table = doc.querySelector('table')
+    if (!table) return null
+    const rows = []
+    table.querySelectorAll('tr').forEach((tr) => {
+      const cells = Array.from(tr.children).filter((el) => /^(TD|TH)$/i.test(el.tagName))
+      if (!cells.length) return
+      const row = cells.map((cell) => {
+        const clone = cell.cloneNode(true)
+        clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'))
+        return (clone.textContent || '')
+          .replace(/\u00a0/g, ' ')
+          .split('\n')
+          .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+          .join('\n')
+          .trim()
+      })
+      if (row.some((c) => c !== '') || row.length > 1) rows.push(row)
+    })
+    if (!rows.length) return null
+    const cols = Math.max(...rows.map((r) => r.length))
+    if (cols < 2) return null
+    return rows.map((r) => {
+      const next = r.slice()
+      while (next.length < cols) next.push('')
+      return next
+    })
+  } catch (_) {
+    return null
+  }
+}
+
+function clipboardTableRows(clipboardData) {
+  if (!clipboardData) return null
+  const fromHtml = tableRowsFromHtml(clipboardData.getData('text/html'))
+  if (fromHtml) return fromHtml
+  return parseTableText(clipboardData.getData('text/plain'))
+}
+
+// 段落里粘贴表格选区：转成真正的表格块（空段原位替换，段落中间则拆成前后段落 + 表格），
+// 而不是把带制表符/换行的文本塞进段落导致离开编辑后被压成一行。
+function onPlainPaste(event) {
+  if (props.block.type !== 'paragraph') return
+  const grid = clipboardTableRows(event.clipboardData)
+  if (!grid) return
+  const el = event.target
+  const value = el.value ?? editableText.value
+  const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length
+  const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start
+  event.preventDefault()
+  emit('paste-table', {
+    index: props.index,
+    rows: grid,
+    before: value.slice(0, start),
+    after: value.slice(end)
+  })
+}
+
+// 表格单元格里粘贴多单元格数据：从当前格开始向右向下填充，行列不够时自动扩展
+function onTableCellPaste(event, ri, ci) {
+  const grid = clipboardTableRows(event.clipboardData)
+  if (!grid) return
+  if (grid.length <= 1 && (grid[0]?.length || 0) <= 1) return
+  event.preventDefault()
+  const table = ensureTableState()
+  if (!table) return
+  // ri = -1 表示表头行；统一换算成「含表头」的行坐标，0 即表头
+  const startRow = ri + 1
+  const startCol = ci
+  const needCols = startCol + Math.max(...grid.map((r) => r.length))
+  while (table.header.length < needCols) insertColumnAt(table.header.length)
+  const needDataRows = Math.max(0, startRow + grid.length - 1)
+  while (table.rows.length < needDataRows) table.rows.push(table.header.map(() => ''))
+  const toCell = (v) => String(v ?? '').trim().replace(/\r?\n/g, '<br>')
+  grid.forEach((row, dr) => {
+    const targetRow = startRow + dr
+    row.forEach((val, dc) => {
+      const targetCol = startCol + dc
+      if (targetCol >= needCols) return
+      if (targetRow === 0) table.header[targetCol] = toCell(val)
+      else if (table.rows[targetRow - 1]) table.rows[targetRow - 1][targetCol] = toCell(val)
+    })
+  })
+  tableWidths.value = (table.widths || []).slice()
+  suppressTableCommit = true
+  tableVersion.value++
+  commitSource()
+  focusCell(ri, ci)
+}
+
 function onCodeInput(event) {
   emptyCodeBackspaces.value = 0
   if (composing || event.isComposing) {
@@ -452,6 +601,47 @@ function onCodeCompositionEnd(event) {
 
 function onKeydown(event) {
   const el = event.target
+  // 语言候选弹窗打开时优先接管方向键 / 回车 / Esc，避免落到上下块切换等逻辑
+  if (showLangSuggest.value) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const len = langSuggestions.value.length
+      if (len) {
+        const step = event.key === 'ArrowDown' ? 1 : -1
+        langSuggestIndex.value = (langSuggestIndex.value + step + len) % len
+      }
+      return
+    }
+    if (
+      event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+      !event.isComposing && !composing
+    ) {
+      event.preventDefault()
+      applyLangSuggestion(langSuggestions.value[langSuggestIndex.value])
+      return
+    }
+    if (event.key === 'Escape' && !event.isComposing) {
+      event.preventDefault()
+      langSuggestDismissed.value = true
+      return
+    }
+  }
+  // 段落里输入 ```java、```rust、~~~py 等围栏后回车：就地转成对应语言的代码块，
+  // 而不是像普通段落那样另起一段。仅在整段只有围栏标记时生效（parseFenceStart 判定），
+  // 且排除 Shift/Ctrl/Alt 组合键与 IME 组合态。标题/引用/列表中不触发。
+  if (
+    event.key === 'Enter' &&
+    !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+    !event.isComposing && !composing &&
+    props.block.type === 'paragraph'
+  ) {
+    const fenceInfo = parseFenceStart(el.value)
+    if (fenceInfo) {
+      event.preventDefault()
+      emit('enter-code', { index: props.index, fence: fenceInfo.fence, lang: fenceInfo.lang })
+      return
+    }
+  }
   if (
     event.key === 'Enter' &&
     !event.shiftKey &&
@@ -860,6 +1050,33 @@ function focusListLine(li, offset = null, endOffset = null) {
   })
 }
 
+// 任务列表标记点击：☐ ↔ ☑ 切换，不进入编辑态；普通列表标记仍走行内定位
+function onListMarkerClick(li, event) {
+  event.stopPropagation()
+  const line = listState.value?.[li]
+  if (line && /\[[ xX]\]/.test(line.prefix)) {
+    toggleTaskLine(li)
+    return
+  }
+  onListLineClick(li, event)
+}
+
+function toggleTaskLine(li) {
+  readListFromDom()
+  const lines = listState.value
+  const line = lines?.[li]
+  if (!line) return
+  const checked = /\[x\]/i.test(line.prefix)
+  const nextPrefix = line.prefix.replace(/\[[ xX]\]/, checked ? '[ ]' : '[x]')
+  if (nextPrefix === line.prefix) return
+  line.prefix = nextPrefix
+  line.marker = checked ? '☐' : '☑'
+  listVersion.value++
+  emit('update-source', { index: props.index, source: serializeListLines(lines) })
+  // 正在编辑该行时，DOM 重建后把焦点还回原行，避免勾选后光标丢失
+  if (props.active && activeLineIndex.value === li) nextTick(() => focusListLine(li))
+}
+
 function onListLineClick(li, event) {
   event.stopPropagation()
   if (!props.active) {
@@ -1207,6 +1424,13 @@ watch(
       // 反向切换（列表 → 段落/标题/引用）：contenteditable 换成 textarea，
       // 同样会丢焦点，active watch 不触发，这里主动聚焦新建的 textarea。
       if (props.active && type !== prevType) nextTick(() => focus())
+    } else if (type === 'code' && prevType && prevType !== 'code') {
+      // 从段落/其他类型就地转成代码块（如输入 ```lang 回车）：textarea 换成 code-input，
+      // active 未变不会触发 active watch，这里补一次聚焦让光标落进代码体。
+      // 必须限定 prevType !== 'code'：否则每次代码输入改 source 都会重跑 focus()，
+      // 而 caret 仍是 pendingCaret（转块时传入的 0），会把光标反复拉回开头。
+      emptyCodeBackspaces.value = 0
+      if (props.active) nextTick(() => focus())
     }
     if (props.active && !isCode.value && !isTable.value && !isList.value) nextTick(resize)
   },
@@ -1471,6 +1695,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
         :value="editableText"
         spellcheck="false"
         @input="onInput"
+        @paste="onPlainPaste"
         @compositionstart="onCompositionStart"
         @compositionend="onCompositionEnd"
         @keydown="onKeydown"
@@ -1479,6 +1704,23 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
         @select="reportCaret"
         @blur="onPlainBlur"
       ></textarea>
+      <div
+        v-if="showLangSuggest"
+        ref="langPopRef"
+        class="fence-lang-pop"
+        :style="{ left: langPopLeft + 'px' }"
+      >
+        <button
+          v-for="(lang, i) in langSuggestions"
+          :key="lang"
+          class="fence-lang-item"
+          :class="{ selected: i === langSuggestIndex }"
+          @mousedown.prevent
+          @mouseenter="langSuggestIndex = i"
+          @click="applyLangSuggestion(lang)"
+        >{{ lang }}</button>
+        <div class="fence-lang-tip">↑↓ 选择 · Enter 确认 · Esc 关闭</div>
+      </div>
     </div>
     <div v-else-if="isHr && active" class="hr-editor">
       <hr />
@@ -1588,6 +1830,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
               :data-cell="`-1-${ci}`"
               v-html="renderInlineText(cell)"
               @keydown="onTableKeydown($event, -1, ci)"
+              @paste="onTableCellPaste($event, -1, ci)"
               @blur="commitTable"
               @mousedown="onThMouseDown($event, ci)"
               @mousemove="onThMouseMove($event, ci)"
@@ -1606,6 +1849,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
               :data-cell="`${ri}-${ci}`"
               v-html="renderInlineText(cell)"
               @keydown="onTableKeydown($event, ri, ci)"
+              @paste="onTableCellPaste($event, ri, ci)"
               @blur="commitTable"
             ></td>
           </tr>
@@ -1620,7 +1864,19 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
         class="list-row"
         :style="{ marginLeft: Math.floor(line.indent.length / 2) * 1.8 + 'em' }"
       >
-        <span class="list-marker" @click="onListLineClick(li, $event)">{{ listMarkerAt(listState, li) }}</span>
+        <span
+          class="list-marker"
+          :class="{ 'task-marker': /\[[ xX]\]/.test(line.prefix || '') }"
+          @mousedown.prevent
+          @click="onListMarkerClick(li, $event)"
+        >
+          <span
+            v-if="/\[[ xX]\]/.test(line.prefix || '')"
+            class="task-box"
+            :class="{ checked: /\[x\]/i.test(line.prefix || '') }"
+          >{{ /\[x\]/i.test(line.prefix || '') ? '✓' : '' }}</span>
+          <template v-else>{{ listMarkerAt(listState, li) }}</template>
+        </span>
         <span
           class="list-line"
           :data-list-line="li"
@@ -1734,26 +1990,6 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
   background: var(--accent-soft);
   color: var(--text-soft);
   border-radius: 0 5px 5px 0;
-}
-.block-input.with-markers {
-  margin: 0.3em 0;
-  padding-left: 1.8em;
-}
-.list-markers {
-  position: absolute;
-  left: 0;
-  top: 0.3em;
-  display: flex;
-  flex-direction: column;
-  pointer-events: none;
-  font-family: inherit;
-  font-size: 16px;
-  line-height: 1.85;
-}
-.list-markers span {
-  display: block;
-  height: 1.85em;
-  color: var(--text);
 }
 .hr-editor {
   margin: 30px 0;
@@ -1991,6 +2227,50 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
   font-size: 12px;
 }
 
+/* 围栏语言候选弹窗（段落里输入 ```ja 时出现） */
+.fence-lang-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  z-index: 60;
+  width: 172px;
+  max-height: 226px;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: var(--shadow);
+}
+.fence-lang-item {
+  display: block;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.fence-lang-item.selected,
+.fence-lang-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.fence-lang-tip {
+  position: sticky;
+  bottom: -5px;
+  margin-top: 4px;
+  padding: 4px 8px 5px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 /* 表格/列表右上角删除整块图标 */
 .table-delete-btn {
   position: absolute;
@@ -2122,6 +2402,33 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
   color: var(--text);
   user-select: none;
   text-align: left;
+}
+.list-marker.task-marker {
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+.list-marker.task-marker:hover .task-box:not(.checked) { border-color: var(--accent); }
+.task-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--text-soft, #888);
+  border-radius: 3px;
+  background: transparent;
+  color: transparent;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: middle;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.task-box.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
 }
 .list-line {
   flex: 1;

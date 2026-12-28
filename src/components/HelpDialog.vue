@@ -134,7 +134,7 @@ const features = [
         </ul>
         <div class="about-meta">
           <span>起舞弄清影，何似在人间</span>
-          <span>版本 1.1.0</span>
+          <span>版本 2.1.0</span>
         </div>
       </div>
     </div>

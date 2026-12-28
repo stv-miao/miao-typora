@@ -16,11 +16,11 @@
 import { ref, computed, watch, nextTick } from 'vue'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  parseBlocks, serializeBlocks, detectBlockType, makeBlock,
-  toEditableText, fromEditableText, parseCodeSource, setImageResolver,
-  visibleOffsetToSource, renderDocumentHtml, stripMarkdownText
+  parseBlocks, serializeBlocks, detectBlockType, makeBlock, parseFenceStart,
+  toEditableText, fromEditableText, parseCodeSource, setImageResolver, createTableSource,
+  tableSourceFromData, visibleOffsetToSource, renderDocumentHtml, stripMarkdownText
 } from './useBlocks.js'
 import { usePreferences } from './usePreferences.js'
 
@@ -116,7 +116,140 @@ export function useEditor() {
   const helpVisible = ref(false)
   const helpTab = ref('shortcuts')
 
+  // ===== 标签页模式 =====
+  // 勾选偏好「标签页模式」后，所有文档以标签页形式在同一个窗口内管理。
+  // 每个标签页保存独立的内容、路径、脏标记与历史栈；切换时先把当前状态写回标签记录，
+  // 再把目标标签的状态装回 content/blocks/history，编辑体验与单文档完全一致。
+  const tabs = ref([])
+  const activeTabId = ref('')
+  let restoringTab = false
+
+  function activeTab() {
+    return tabs.value.find((t) => t.id === activeTabId.value) || null
+  }
+
+  function makeTab(path = '', text = '', dirty = false, snap = null) {
+    return {
+      id: 'tab-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      path: path || '',
+      content: text,
+      dirty,
+      history: snap ? [...snap.history] : [text],
+      historyIndex: snap ? snap.historyIndex : 0
+    }
+  }
+
+  function normalizeTabPath(path) {
+    return String(path || '').replace(/\\/g, '/').toLowerCase()
+  }
+
+  // 把当前编辑器状态写回当前标签页（切换标签/关闭标签/新建标签前调用）
+  function saveActiveTabState() {
+    const tab = activeTab()
+    if (!tab) return
+    flushHistory()
+    tab.content = content.value
+    tab.path = currentPath.value
+    tab.dirty = isDirty.value
+    tab.history = [...history.value]
+    tab.historyIndex = historyIndex.value
+  }
+
+  // 把某个标签页的状态装回编辑器（loading/restoringTab 屏蔽写回与误标脏）
+  function applyTabState(tab) {
+    restoringTab = true
+    loading.value = true
+    clearHistoryTimer()
+    currentPath.value = tab.path
+    content.value = tab.content
+    blocks.value = parseBlocks(tab.content)
+    activeIndex.value = -1
+    history.value = [...(tab.history || [tab.content])]
+    historyIndex.value = tab.historyIndex ?? 0
+    isDirty.value = !!tab.dirty
+    nextTick(() => {
+      loading.value = false
+      restoringTab = false
+    })
+  }
+
+  function switchTab(id) {
+    if (id === activeTabId.value) return
+    const target = tabs.value.find((t) => t.id === id)
+    if (!target) return
+    saveActiveTabState()
+    activeTabId.value = id
+    applyTabState(target)
+  }
+
+  // 标签栏需要实时显示标题与未保存圆点：把当前文档的改动同步回当前标签记录
+  watch([content, currentPath], () => {
+    if (loading.value || restoringTab) return
+    const tab = activeTab()
+    if (!tab) return
+    tab.content = content.value
+    tab.path = currentPath.value
+  })
+  watch(isDirty, (value) => {
+    if (restoringTab) return
+    const tab = activeTab()
+    if (tab) tab.dirty = value
+  })
+
+  // 开启标签页模式：把当前文档作为第一个标签页
+  function enableTabMode() {
+    flushHistory()
+    const tab = makeTab(currentPath.value, content.value, isDirty.value, {
+      history: history.value,
+      historyIndex: historyIndex.value
+    })
+    tabs.value = [tab]
+    activeTabId.value = tab.id
+  }
+
+  // 关闭标签页模式：只保留当前标签页，后续打开文件回到「当前窗口直接加载」
+  function disableTabMode() {
+    saveActiveTabState()
+    const cur = activeTab()
+    if (cur) {
+      tabs.value = [cur]
+      activeTabId.value = cur.id
+    }
+  }
+
+  watch(() => prefs.tabMode, (on) => {
+    if (on) enableTabMode()
+    else disableTabMode()
+  })
+
+  // 启动时已开启标签页模式：用初始文档创建首个标签页
+  if (prefs.tabMode) enableTabMode()
+
   const currentName = computed(() => currentPath.value.split(/[\\/]/).pop() || '未命名文档')
+
+  // 取文件所在目录：处理 Windows 盘符根目录（C:\a.md -> C:\）与 POSIX 根目录
+  function parentDirOf(path) {
+    const s = String(path || '')
+    const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+    if (idx < 0) return ''
+    if (idx === 0) return s.slice(0, 1)
+    const dir = s.slice(0, idx)
+    return /^[A-Za-z]:$/.test(dir) ? dir + s[idx] : dir
+  }
+
+  // 文件面板的根目录：用户显式打开过文件夹则用它；否则跟随当前文件所在目录，
+  // 这样直接打开单个 .md 时也能列出并搜索同目录（含子目录）下的所有 Markdown 文件。
+  const fileRootPath = computed(() => folderPath.value || parentDirOf(currentPath.value))
+
+  // 文件列表异步加载序号：快速切换文件/目录时丢弃过期结果，避免旧目录列表覆盖新目录
+  let folderLoadSeq = 0
+
+  // 清空自动跟随的文件列表（仅在未显式打开文件夹时生效）
+  function clearAutoFileList() {
+    if (folderPath.value) return
+    folderLoadSeq += 1
+    files.value = []
+  }
 
   // 查找用文本要与编辑器里 textarea 的内容一致：代码块 source 带 ``` 围栏，需取正文。
   function findTextFor(block) {
@@ -241,6 +374,14 @@ export function useEditor() {
     commitSnapshot(content.value)
   }
 
+  // 源码模式下直接编辑的是 content，不经过 syncContent，历史栈不会自动记录这段改动。
+  // 退出源码模式、blocks 按源码重建后调用：把当前内容压入历史栈，
+  // 否则退出后按 Ctrl+Z 会直接跳回进入源码模式前的旧快照，丢掉源码里写的内容。
+  function syncHistoryWithContent() {
+    flushHistory()
+    commitSnapshot(content.value)
+  }
+
   // 打开/新建/清空文档时，历史栈必须以该文档的初始内容重建，
   // 否则 history[0] 会停留在启动时的空草稿，撤销一次就回到空白。
   function resetHistory(text) {
@@ -312,8 +453,66 @@ export function useEditor() {
     return true
   }
 
+  function rememberRecentFile(path) {
+    if (!prefs.rememberHistory) return
+    const next = [path, ...recentFiles.value.filter((p) => p !== path)].slice(0, 30)
+    recentFiles.value = next
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next))
+  }
+
+  // 未显式打开文件夹时，文件面板跟随当前文件所在目录；
+  // 同一目录内切换无需重复扫描，列表为空（如刚从其他目录切过来）时补扫。
+  function refreshFolderAfterPathChange(path, previousPath) {
+    if (
+      !folderPath.value &&
+      (parentDirOf(path) !== parentDirOf(previousPath) || !files.value.length)
+    ) {
+      refreshFolder()
+    }
+  }
+
+  // 标签页模式：打开文件到新标签页；已在标签页中打开则直接切换过去。
+  // 当前若是空白未命名的标签页则复用它，避免多出一个空标签。
+  async function openPathInTab(path) {
+    const key = normalizeTabPath(path)
+    const existing = tabs.value.find((t) => t.path && normalizeTabPath(t.path) === key)
+    if (existing) {
+      switchTab(existing.id)
+      return
+    }
+    const previousPath = currentPath.value
+    try {
+      const text = await invoke('read_file', { path })
+      saveActiveTabState()
+      const cur = activeTab()
+      let tab
+      if (cur && !cur.path && !cur.dirty && !String(cur.content || '').trim()) {
+        tab = cur
+        tab.path = path
+        tab.content = text
+        tab.dirty = false
+        tab.history = [text]
+        tab.historyIndex = 0
+      } else {
+        tabs.value.push(makeTab(path, text, false))
+        tab = tabs.value[tabs.value.length - 1]
+      }
+      activeTabId.value = tab.id
+      applyTabState(tab)
+      refreshFolderAfterPathChange(path, previousPath)
+      rememberRecentFile(path)
+    } catch (error) {
+      notify(String(error), 'error')
+    }
+  }
+
   async function loadPath(path) {
     if (!requireTauri()) return
+    if (prefs.tabMode) {
+      await openPathInTab(path)
+      return
+    }
+    const previousPath = currentPath.value
     try {
       const text = await invoke('read_file', { path })
       loading.value = true
@@ -322,12 +521,8 @@ export function useEditor() {
       setBlocksFromContent()
       resetHistory(text)
       isDirty.value = false
-      // 记住历史文件（受偏好控制）
-      if (prefs.rememberHistory) {
-        const next = [path, ...recentFiles.value.filter((p) => p !== path)].slice(0, 30)
-        recentFiles.value = next
-        localStorage.setItem(RECENT_KEY, JSON.stringify(next))
-      }
+      refreshFolderAfterPathChange(path, previousPath)
+      rememberRecentFile(path)
       // 关键：watch(content) 是异步的，必须等它执行完再放开 loading，
       // 否则 watch 执行时 loading 已是 false，会把刚加载的文件误判为「已修改」
       nextTick(() => { loading.value = false })
@@ -338,10 +533,30 @@ export function useEditor() {
   }
 
   /**
-   * 打开文件对话框。行为模仿 Typora：
-   *  - 当前窗口为空 -> 直接在当前窗口加载；
-   *  - 当前已有内容 -> 新开一个 WebviewWindow，用 ?file=<路径> 传递目标文件，
-   *    新窗口挂载时由 App.loadFileFromUrl 解析并加载，互不干扰当前草稿。
+   * 打开文件前若当前文档有未保存修改，先弹确认框。
+   * 返回 'save' | 'discard' | 'cancel'（与退出/关窗提示保持一致）。
+   */
+  async function confirmUnsavedBeforeOpen() {
+    try {
+      await ElMessageBox.confirm('当前文件有未保存的修改，是否保存？', '未保存的修改', {
+        type: 'warning',
+        confirmButtonText: '保存',
+        cancelButtonText: '不保存',
+        distinguishCancelAndClose: true,
+        closeOnClickModal: false,
+        customClass: 'unsaved-dialog'
+      })
+      return 'save'
+    } catch (action) {
+      return action === 'cancel' ? 'discard' : 'cancel'
+    }
+  }
+
+  /**
+   * 打开文件对话框：始终在当前窗口加载所选文件。
+   * 之前当前窗口有内容时会 new WebviewWindow 开新窗口，但在 Windows 上 WebView2
+   * 创建第二个 webview 容易失败（HRESULT 0x8007139F 组或资源的状态不正确），
+   * 导致弹「打开窗口失败」且文件打不开。改为单窗口加载，并在覆盖前确认未保存修改。
    */
   async function openFile() {
     if (!requireTauri()) return
@@ -350,32 +565,20 @@ export function useEditor() {
       filters: [{ name: 'Markdown', extensions: ['md', 'markdown', 'txt'] }]
     })
     if (!selected) return
-    // 当前窗口还没有内容时，直接在当前窗口打开（不新开窗口）
-    if (!content.value.trim()) {
-      await loadPath(selected)
+    // 标签页模式：直接在当前窗口新开一个标签页，不影响当前文档，无需覆盖前确认
+    if (prefs.tabMode) {
+      await openPathInTab(selected)
       return
     }
-    // 当前窗口已有内容：在新窗口打开该文件，保持当前窗口不变
-    try {
-      const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow')
-      const url = new URL(window.location.href)
-      url.searchParams.set('file', selected)
-      const name = selected.split(/[\\/]/).pop() || 'miaoTypora'
-      const label = `file-${Date.now()}`
-      const win = new WebviewWindow(label, {
-        url: url.toString(),
-        title: name,
-        width: 1280,
-        height: 800,
-        minWidth: 900,
-        minHeight: 600
-      })
-      win.once('tauri://error', (e) => {
-        notify(`打开窗口失败: ${e.payload || '未知错误'}`, 'error')
-      })
-    } catch (error) {
-      notify(`打开窗口失败: ${error}`, 'error')
+    if (isDirty.value) {
+      const choice = await confirmUnsavedBeforeOpen()
+      if (choice === 'cancel') return
+      if (choice === 'save') {
+        const saved = await saveFile()
+        if (!saved) return
+      }
     }
+    await loadPath(selected)
   }
 
   async function openFolder() {
@@ -387,14 +590,25 @@ export function useEditor() {
   }
 
   async function refreshFolder() {
-    if (!folderPath.value || !requireTauri()) return
+    const root = fileRootPath.value
+    if (!root) {
+      folderLoadSeq += 1
+      files.value = []
+      return
+    }
+    if (!isTauri) return
+    const seq = ++folderLoadSeq
     try {
-      files.value = await invoke('list_markdown_files', {
-        dir: folderPath.value,
+      const list = await invoke('list_markdown_files', {
+        dir: root,
         recursive: true
       })
+      if (seq === folderLoadSeq) files.value = list
     } catch (error) {
-      notify(String(error), 'error')
+      if (seq !== folderLoadSeq) return
+      files.value = []
+      // 自动跟随当前文件目录失败时不弹窗打扰；用户显式打开文件夹失败才提示
+      if (folderPath.value) notify(String(error), 'error')
     }
   }
 
@@ -672,6 +886,7 @@ ${renderDocumentHtml(content.value)}
     setBlocksFromContent()
     resetHistory(WELCOME_MD)
     currentPath.value = ''
+    clearAutoFileList()
     isDirty.value = false
     notify('已清空未保存的草稿', 'success')
   }
@@ -680,7 +895,11 @@ ${renderDocumentHtml(content.value)}
   function clearHistory() {
     recentFiles.value = []
     folderPath.value = ''
-    files.value = []
+    if (currentPath.value) refreshFolder()
+    else {
+      folderLoadSeq += 1
+      files.value = []
+    }
     try { localStorage.removeItem(RECENT_KEY) } catch (_) { /* 忽略 */ }
     notify('已清除历史文件记录', 'success')
   }
@@ -703,14 +922,81 @@ ${renderDocumentHtml(content.value)}
   // 注意不清空 content 对应的草稿 watch —— watch 会在下一次输入时自动写入新草稿。
   function newFile() {
     const text = '# 未命名文档\n\n'
+    // 标签页模式：新建文档开一个新标签页，不覆盖当前文档
+    if (prefs.tabMode) {
+      saveActiveTabState()
+      tabs.value.push(makeTab('', text, false))
+      const tab = tabs.value[tabs.value.length - 1]
+      activeTabId.value = tab.id
+      applyTabState(tab)
+      activateBlock(0, 'end')
+      notify('已新建文档')
+      return
+    }
     content.value = text
     setBlocksFromContent()
     resetHistory(text)
     currentPath.value = ''
+    clearAutoFileList()
     isDirty.value = false
     // 激活第一行，让 BlockEditor 的 active watch 自动聚焦，无需再点一下
     activateBlock(0, 'end')
     notify('已新建文档')
+  }
+
+  // 关闭标签页：先切到该标签；有未保存修改时弹「保存 / 不保存 / 取消」。
+  // 关掉最后一个标签页时补一个空白标签页，界面不会出现空窗。
+  async function closeTab(id) {
+    const idx = tabs.value.findIndex((t) => t.id === id)
+    if (idx < 0) return
+    if (id !== activeTabId.value) switchTab(id)
+    if (isDirty.value) {
+      const choice = await confirmUnsavedBeforeOpen()
+      if (choice === 'cancel') return
+      if (choice === 'save') {
+        const saved = await saveFile()
+        if (!saved) return
+      }
+    }
+    const closeIdx = tabs.value.findIndex((t) => t.id === id)
+    if (closeIdx < 0) return
+    tabs.value.splice(closeIdx, 1)
+    if (!tabs.value.length) {
+      tabs.value.push(makeTab('', '', false))
+      const blank = tabs.value[0]
+      activeTabId.value = blank.id
+      applyTabState(blank)
+      return
+    }
+    const next = tabs.value[Math.min(closeIdx, tabs.value.length - 1)]
+    activeTabId.value = next.id
+    applyTabState(next)
+  }
+
+  /**
+   * 退出程序 / 关闭窗口前的统一保存守卫：
+   * 逐个检查未保存的文档（标签页模式下逐个标签），弹「保存 / 不保存 / 取消」。
+   * 返回 true 表示可以继续关闭，false 表示用户取消或保存对话框被取消。
+   */
+  async function ensureAllSaved() {
+    if (!prefs.tabMode) {
+      if (!isDirty.value) return true
+      const choice = await confirmUnsavedBeforeOpen()
+      if (choice === 'cancel') return false
+      if (choice === 'save') return await saveFile()
+      return true
+    }
+    for (const tab of tabs.value) {
+      if (!tab.dirty) continue
+      switchTab(tab.id)
+      const choice = await confirmUnsavedBeforeOpen()
+      if (choice === 'cancel') return false
+      if (choice === 'save') {
+        const saved = await saveFile()
+        if (!saved) return false
+      }
+    }
+    return true
   }
 
   function updateBlockSource({ index, source }) {
@@ -719,7 +1005,11 @@ ${renderDocumentHtml(content.value)}
     block.source = source
     if (block.type === 'paragraph') {
       const detected = detectBlockType(source)
-      if (detected !== 'paragraph') block.type = detected
+      // 围栏代码块：用户刚敲 ``` / ```java（只有未闭合的开头行）时先保持段落态，
+      // 等按回车（enterCodeBlock）或粘贴完整闭合代码块时再转成代码块。
+      // 否则一输入 ``` 就立刻跳成代码编辑器，根本来不及输入语言，与 Typora 不符。
+      const incompleteFence = detected === 'code' && !!parseFenceStart(source)
+      if (detected !== 'paragraph' && !incompleteFence) block.type = detected
     }
     syncContent()
   }
@@ -759,6 +1049,17 @@ ${renderDocumentHtml(content.value)}
     blocks.value.splice(index, 0, makeBlock(detectBlockType(source), source))
     syncContent()
     activateBlock(index, 'end')
+  }
+
+  // 在段落里输入 ```java / ```rust 后回车：把该段落就地转成对应语言的代码块，
+  // 光标（caret=0）直接落进空的代码体，用户可立即输入代码。
+  // 空语言（只输入 ``` 回车）生成无语言标记的纯代码块。
+  function enterCodeBlock({ index, fence = '```', lang = '' }) {
+    const block = blocks.value[index]
+    if (!block) return
+    const f = fence || '```'
+    const source = `${f}${lang ? ` ${lang}` : ''}\n\n${f}`
+    setBlockContent(index, source, 'code', 0)
   }
 
   function setBlockContent(index, source, type, caret = 'end') {
@@ -1114,10 +1415,71 @@ ${renderDocumentHtml(content.value)}
     }
     const templates = {
       'code-block': '```js\n// 代码\n```',
-      table: '| 列1 | 列2 |\n| --- | --- |\n| 内容 | 内容 |',
       hr: '---'
     }
     if (templates[cmd]) insertBlockWithSource(index + 1, templates[cmd])
+  }
+
+  // 按「列 × 行」插入空表格块（对话框确认后调用）。
+  // index 是打开对话框前捕获的块下标：对话框输入框获得焦点会让当前块失焦（activeIndex 归 -1），
+  // 不能等到确认时再读取，否则表格会被插到文末。
+  // 当前块是空段落时直接替换它，否则插在该块之后；插入后光标落在表头首格可直接输入。
+  function insertTable({ rows = 3, cols = 3, index = -1 } = {}) {
+    const rowNum = Number(rows)
+    const colNum = Number(cols)
+    const safeRows = Number.isFinite(rowNum) ? Math.min(200, Math.max(1, Math.floor(rowNum))) : 3
+    const safeCols = Number.isFinite(colNum) ? Math.min(20, Math.max(1, Math.floor(colNum))) : 3
+    const source = createTableSource(safeRows, safeCols)
+    const target = Number.isInteger(index) && index >= 0 && index < blocks.value.length
+      ? index
+      : (activeIndex.value >= 0 ? activeIndex.value : Math.max(0, blocks.value.length - 1))
+    const block = blocks.value[target]
+    if (!block) return
+    const caret = { table: true, ri: -1, ci: 0, offset: 0 }
+    if (!block.source.trim()) {
+      setBlockContent(target, source, 'table', caret)
+    } else {
+      blocks.value.splice(target + 1, 0, makeBlock('table', source))
+      syncContent()
+      activateBlock(target + 1, caret)
+    }
+  }
+
+  /**
+   * 把剪贴板里的表格数据（二维数组，第一行作表头）粘贴为真正的表格块。
+   * 行为模仿 Typora：
+   *  - 剪贴在空段落上：该段落就地替换成表格；
+   *  - 剪贴在段落中间：按光标位置拆成「前文段落 + 表格 + 后文段落」；
+   *  - 前后文都为空且下标失效时退化为在末尾插入。
+   * 光标直接落到表格第一个表头单元格，方便继续编辑。
+   */
+  function insertTableData({ rows, index = -1, before = '', after = '' } = {}) {
+    const source = tableSourceFromData(rows)
+    if (!source || !blocks.value.length) return
+    const target = Number.isInteger(index) && index >= 0 && index < blocks.value.length
+      ? index
+      : (activeIndex.value >= 0 ? activeIndex.value : blocks.value.length - 1)
+    const block = blocks.value[target]
+    if (!block) return
+    const caret = { table: true, ri: -1, ci: 0, offset: 0 }
+    const beforeText = String(before ?? '')
+    const afterText = String(after ?? '')
+    if (block.type === 'paragraph') {
+      // 段落任意位置都可用：空段落原位替换，段落中间拆分为前后文本 + 表格
+      const replacement = []
+      if (beforeText) replacement.push(makeBlock('paragraph', beforeText))
+      const tableOffset = replacement.length
+      replacement.push(makeBlock('table', source))
+      if (afterText) replacement.push(makeBlock('paragraph', afterText))
+      blocks.value.splice(target, 1, ...replacement)
+      syncContent()
+      activateBlock(target + tableOffset, caret)
+      return
+    }
+    // 非段落块（标题/引用/列表等）：保持原块不动，在它后面插入表格
+    blocks.value.splice(target + 1, 0, makeBlock('table', source))
+    syncContent()
+    activateBlock(target + 1, caret)
   }
 
   // 把路径规范为当前系统风格的绝对路径片段（仅做字符串处理，不依赖 Node path）
@@ -1258,11 +1620,17 @@ ${renderDocumentHtml(content.value)}
   return {
     content,
     blocks,
+    tabs,
+    activeTabId,
+    switchTab,
+    closeTab,
+    ensureAllSaved,
     activeIndex,
     pendingCaret,
     currentPath,
     currentName,
     folderPath,
+    fileRootPath,
     files,
     filteredFiles,
     isDirty,
@@ -1291,6 +1659,9 @@ ${renderDocumentHtml(content.value)}
     deactivateBlock,
     insertBlockAfter,
     insertBlockWithSource,
+    enterCodeBlock,
+    insertTable,
+    insertTableData,
     setBlockContent,
     splitBlock,
     deleteBlockRanges,
@@ -1298,6 +1669,8 @@ ${renderDocumentHtml(content.value)}
     moveFocus,
     escapeBlock,
     setBlocksFromContent,
+    flushHistory,
+    syncHistoryWithContent,
     setTheme,
     history,
     historyIndex,

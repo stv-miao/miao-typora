@@ -14,6 +14,8 @@ const STORAGE_KEY = 'miao-typora:preferences'
 
 // 所有偏好项的默认值
 export const DEFAULT_PREFERENCES = {
+  // 通用 / 常规
+  tabMode: false,                    // 标签页模式：同窗口内用标签页打开多个文件
   // 文件
   startupDesktop: 'open-restore',   // 启动桌面：打开并恢复 / 打开空白窗口
   outlineCollapsible: true,          // 允许折叠标题并展示相应的大纲视图

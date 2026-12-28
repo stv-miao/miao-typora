@@ -19,7 +19,7 @@
         :headings="headings"
         :active-heading-index="activeHeadingIndex"
         :current-path="currentPath"
-        :folder-path="folderPath"
+        :folder-path="fileRootPath"
         :search-query="searchQuery"
         :outline-collapsible="prefs.outlineCollapsible"
         @update:mode="sidebarMode = $event"
@@ -30,47 +30,59 @@
         @refresh="refreshFolder"
         />
 
-      <main
-        ref="writingArea"
-        class="writing-area"
-        @scroll.passive="onWritingScroll"
-        @mousedown="onWritingMouseDown"
-        @mousemove="onWritingMouseMove"
-        @click.capture="onWritingClickCapture"
-        >
-        <textarea
-          v-if="sourceMode"
-          v-model="content"
-          class="source-input"
-          spellcheck="false"
-          placeholder="Markdown 源码…"
-          ></textarea>
-        <div v-else class="document">
-          <!-- 虚拟列表上下占位：撑出未渲染块的高度，保持滚动条与块位置正确 -->
-          <div class="virtual-spacer" :style="{ height: padTop + 'px' }"></div>
-          <BlockEditor
-            v-for="entry in visibleBlocks"
-            :key="entry.block.id"
-            :ref="(el) => setBlockRef(el, entry.index)"
-            :block="entry.block"
-            :index="entry.index"
-            :active="activeIndex === entry.index"
-            :caret="pendingCaret"
-            @activate="activateBlock"
-            @deactivate="deactivateBlock"
-            @update-source="updateBlockSource"
-            @enter="insertBlockAfter"
-            @split-block="splitBlock"
-            @backspace-empty="backspaceEmpty"
-            @move="moveFocus"
-            @escape="escapeBlock"
-            @caret="onCaret"
-            @measure="onBlockMeasure"
-            />
-          <div class="virtual-spacer" :style="{ height: padBottom + 'px' }"></div>
-          <div class="document-end" @click="insertBlockAfter(blocks.length - 1)">点击此处继续写作</div>
-        </div>
-      </main>
+      <div class="editor-pane">
+        <TabBar
+          v-if="prefs.tabMode && !focusMode"
+          :tabs="tabs"
+          :active-id="activeTabId"
+          @select="switchTab"
+          @close="closeTab"
+          @new="newFile"
+          />
+        <main
+          ref="writingArea"
+          class="writing-area"
+          @scroll.passive="onWritingScroll"
+          @mousedown="onWritingMouseDown"
+          @mousemove="onWritingMouseMove"
+          @click.capture="onWritingClickCapture"
+          >
+          <textarea
+            v-if="sourceMode"
+            v-model="content"
+            class="source-input"
+            spellcheck="false"
+            placeholder="Markdown 源码…"
+            ></textarea>
+          <div v-else class="document">
+            <!-- 虚拟列表上下占位：撑出未渲染块的高度，保持滚动条与块位置正确 -->
+            <div class="virtual-spacer" :style="{ height: padTop + 'px' }"></div>
+            <BlockEditor
+              v-for="entry in visibleBlocks"
+              :key="entry.block.id"
+              :ref="(el) => setBlockRef(el, entry.index)"
+              :block="entry.block"
+              :index="entry.index"
+              :active="activeIndex === entry.index"
+              :caret="pendingCaret"
+              @activate="activateBlock"
+              @deactivate="deactivateBlock"
+              @update-source="updateBlockSource"
+              @enter="insertBlockAfter"
+              @enter-code="enterCodeBlock"
+              @paste-table="insertTableData"
+              @split-block="splitBlock"
+              @backspace-empty="backspaceEmpty"
+              @move="moveFocus"
+              @escape="escapeBlock"
+              @caret="onCaret"
+              @measure="onBlockMeasure"
+              />
+            <div class="virtual-spacer" :style="{ height: padBottom + 'px' }"></div>
+            <div class="document-end" @click="insertBlockAfter(blocks.length - 1)">点击此处继续写作</div>
+          </div>
+        </main>
+      </div>
     </div>
 
     <StatusBar
@@ -114,6 +126,12 @@
       @clear-history="clearHistory"
       />
 
+    <InsertTableDialog
+      :visible="tableDialogVisible"
+      @confirm="confirmInsertTable"
+      @close="tableDialogVisible = false"
+      />
+
     <AssistantPanel
       v-if="prefs.aiEnabled"
       :ai="ai"
@@ -143,7 +161,6 @@
  * 具体文档逻辑全部委托给 useEditor()，本组件几乎不碰 Markdown 文本本身。
  */
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { ElMessageBox } from 'element-plus'
 import MenuBar from './components/MenuBar.vue'
 import FileSidebar from './components/FileSidebar.vue'
 import BlockEditor from './components/BlockEditor.vue'
@@ -151,8 +168,10 @@ import StatusBar from './components/StatusBar.vue'
 import FindPanel from './components/FindPanel.vue'
 import HelpDialog from './components/HelpDialog.vue'
 import PreferencesDialog from './components/PreferencesDialog.vue'
+import InsertTableDialog from './components/InsertTableDialog.vue'
 import AssistantPanel from './components/AssistantPanel.vue'
 import ContextMenu from './components/ContextMenu.vue'
+import TabBar from './components/TabBar.vue'
 import { useEditor } from './composables/useEditor.js'
 import { usePreferences } from './composables/usePreferences.js'
 import { useAi } from './composables/useAi.js'
@@ -160,16 +179,17 @@ import { detectBlockType } from './composables/useBlocks.js'
 import { useVirtualList } from './composables/useVirtualList.js'
 
 const {
-  content, blocks, activeIndex, pendingCaret, currentPath, currentName,
-  folderPath, files, filteredFiles, isDirty, theme, sidebarVisible, sidebarMode,
+  content, blocks, tabs, activeTabId, switchTab, closeTab, ensureAllSaved,
+  activeIndex, pendingCaret, currentPath, currentName,
+  fileRootPath, files, filteredFiles, isDirty, theme, sidebarVisible, sidebarMode,
   headings, wordCount, lineCount, cursor, searchQuery,
   focusMode, typewriterMode, findQuery, replaceQuery, findPanelVisible, matchCount,
   currentMatchIndex, findScrollTick, findScrollTarget, helpVisible, helpTab,
   openFile, openFolder, loadPath, saveFile, exportHtml, exportPdf, newFile, refreshFolder,
   clearDrafts, clearHistory,
   updateBlockSource, updateCaret, activateBlock, deactivateBlock,
-  insertBlockAfter, insertBlockWithSource,   setBlockContent, splitBlock, deleteBlockRanges,
-  backspaceEmpty, moveFocus, escapeBlock, setBlocksFromContent,
+  insertBlockAfter, insertBlockWithSource, enterCodeBlock, insertTable, insertTableData, setBlockContent, splitBlock, deleteBlockRanges,
+  backspaceEmpty, moveFocus, escapeBlock, setBlocksFromContent, flushHistory, syncHistoryWithContent,
   setTheme, undo, redo, toggleFocusMode, toggleTypewriter,
   openFind, closeFind, findNext, findPrev, replaceCurrent, replaceAll,
   copyText, cutText, pasteText, selectAllText, clearInlineFormat,
@@ -179,6 +199,21 @@ const {
 const { prefs, resetAll: resetPreferences } = usePreferences()
 const ai = useAi()
 const prefsVisible = ref(false)
+// 插入表格对话框：记录打开前的目标块下标（对话框聚焦会让当前块失焦，activeIndex 会被清空）
+const tableDialogVisible = ref(false)
+let tableInsertIndex = -1
+
+function openTableDialog() {
+  tableInsertIndex = activeIndex.value >= 0
+    ? activeIndex.value
+    : Math.max(0, blocks.value.length - 1)
+  tableDialogVisible.value = true
+}
+
+function confirmInsertTable({ rows, cols }) {
+  insertTable({ rows, cols, index: tableInsertIndex })
+  tableInsertIndex = -1
+}
 
 function getAiContext(target) {
   if (target === 'document') return content.value
@@ -188,6 +223,12 @@ function getAiContext(target) {
 }
 
 function applyAiResult(target, text) {
+  // 源码模式下 blocks 是过期快照，块级/追加应用会基于旧数据覆盖源码；
+  // 整篇替换（document）直接写 content，不受影响，仍然允许。
+  if (sourceMode.value && target !== 'document') {
+    notify('源码模式下仅支持「整篇文档」替换，请退出源码模式（Ctrl+/）后再插入到块或文末', 'warning')
+    return false
+  }
   return applyAiEdit(target, text)
 }
 
@@ -541,17 +582,42 @@ function handleInsert(item) {
 }
 
 /**
+ * 源码模式下必须禁用的命令：编辑区是纯文本 textarea，blocks 仍停留在进入源码模式前的
+ * 旧快照（只有退出源码模式时才会重建）。这些命令全部基于 blocks 执行，一旦在源码模式
+ * 下触发，要么拿旧 blocks 重新序列化覆盖刚写的源码，要么把内容写到已卸载的块上。
+ */
+const SOURCE_MODE_BLOCKED_COMMANDS = new Set([
+  // 段落 / 块格式
+  'heading-1', 'heading-2', 'heading-3', 'heading-4', 'heading-5', 'heading-6',
+  'paragraph', 'ul', 'ol', 'task', 'quote', 'code-block', 'hr', 'table',
+  'heading-up', 'heading-down',
+  // 行内格式
+  'bold', 'italic', 'strike', 'underline', 'inline-code', 'link', 'image', 'clear-format',
+  // 历史栈 / 查找替换 / 基于块选区的操作
+  'undo', 'redo', 'find', 'replace', 'copy-as-markdown', 'paste-plain',
+  'cut', 'copy', 'paste', 'select-all',
+  'select-line', 'select-word', 'delete-word', 'delete-line'
+])
+
+/**
  * 统一命令分发中心：菜单项、右键菜单、快捷键最终都汇入这里，
  * 保证「同一个功能只有一处实现」。未知命令静默忽略，方便未来增量添加。
  */
 function handleCommand(cmd) {
+  // 源码模式：块级/行内/查找替换/撤销等命令一律忽略，避免旧 blocks 覆盖源码内容。
+  // 快捷键层（onKeydown）对源码模式做了单独分流，原生撤销、复制等交给 textarea 自己处理。
+  if (sourceMode.value && SOURCE_MODE_BLOCKED_COMMANDS.has(cmd)) return
   if (cmd === 'export-pdf') { exportPdf(); return }
   if (cmd === 'export-html') { exportHtml(); return }
   switch (cmd) {
     case 'new': newFile(); break
     case 'preferences': prefsVisible.value = true; break
-    case 'quit':
-    case 'close-window': quitApp(); break
+    case 'quit': quitApp(); break
+    case 'close-window':
+      // 标签页模式：Ctrl+W / 关闭窗口 关闭当前标签页；否则保持原「退出窗口」行为
+      if (prefs.tabMode) closeTab(activeTabId.value)
+      else quitApp()
+      break
     case 'open': openFile(); break
     case 'open-folder': openFolder(); break
     case 'save': saveFile(); break
@@ -584,9 +650,10 @@ function handleCommand(cmd) {
     case 'task':
     case 'quote':
     case 'code-block':
-    case 'table':
     case 'hr':
       setBlockFormat(cmd); break
+    case 'table':
+      openTableDialog(); break
     case 'heading-up': adjustHeading(-1); break
     case 'heading-down': adjustHeading(1); break
     case 'bold':
@@ -772,7 +839,19 @@ function jumpToHeading({ index }) {
 }
 
 function toggleSourceMode() {
-  if (sourceMode.value) setBlocksFromContent()
+  if (sourceMode.value) {
+    // 退出源码模式：按源码重建 blocks，并把源码期间的改动记入历史栈，
+    // 这样退出后按 Ctrl+Z 是回到「源码编辑前」，而不会把源码里写的内容整个丢掉。
+    setBlocksFromContent()
+    syncHistoryWithContent()
+  } else {
+    // 进入源码模式：先把尚未落地的编辑快照写进历史，作为源码编辑前的基线；
+    // blocks 随后变成过期快照，关闭基于它工作的查找面板，并清理跨块选区 / 右键菜单。
+    flushHistory()
+    closeFind()
+    clearDocSelection()
+    contextMenuVisible.value = false
+  }
   sourceMode.value = !sourceMode.value
 }
 
@@ -930,6 +1009,9 @@ function onDocSelectionKeydownCapture(event) {
  * 注意捕获阶段还有两个更优先的处理器（查找面板、跨块选区），会先于本函数拦截按键。
  */
 function onKeydown(event) {
+  // 插入表格对话框打开时，键盘事件全部交给对话框自身（输入、Enter 确认、Esc 取消），
+  // 不再触发全局快捷键，避免在数字输入框里按 Ctrl+A 等被文档命令抢走。
+  if (tableDialogVisible.value) return
   const mod = event.ctrlKey || event.metaKey
   const key = /^Digit\d$/.test(event.code) ? event.code.slice(5) : event.key.toLowerCase()
 
@@ -944,6 +1026,50 @@ function onKeydown(event) {
 
   // 智能助手面板内的输入框保留原生编辑快捷键（Ctrl+Z / Ctrl+A 等），避免误触发文档撤销
   if (event.target?.closest?.('.ai-panel')) return
+
+  // 源码模式：编辑区是原生 textarea，撤销/重做、加粗、标题、段落、Shift+选择/删除等
+  // 都应交给浏览器原生行为，否则会被全局处理器 preventDefault 后拿去操作已过期的 blocks。
+  // 这里只保留文件、视图、缩放类不影响文档内容的快捷键。
+  if (sourceMode.value) {
+    if (!mod && !event.altKey) {
+      const fnMap = { F8: 'focus-mode', F9: 'typewriter', F11: 'fullscreen' }
+      if (fnMap[event.key]) {
+        event.preventDefault()
+        handleCommand(fnMap[event.key])
+      }
+      return
+    }
+    if (!mod || event.altKey) return
+    if (event.shiftKey) {
+      // 用 event.code 判符号键：Ctrl+Shift+= 等组合的 event.key 会变成 '+'
+      const shiftMap = {
+        KeyS: 'save-as',
+        KeyL: 'toggle-sidebar',
+        Digit1: 'show-outline',
+        Digit2: 'focus-mode',
+        Digit3: 'show-files',
+        Equal: 'zoom-in',
+        Minus: 'zoom-out',
+        Digit0: 'zoom-reset'
+      }
+      const cmd = shiftMap[event.code]
+      if (cmd) {
+        event.preventDefault()
+        handleCommand(cmd)
+      }
+      return
+    }
+    const simpleMap = {
+      s: 'save', o: 'open', n: 'new', w: 'close-window',
+      ',': 'preferences', '/': 'source-mode'
+    }
+    const cmd = simpleMap[key]
+    if (cmd) {
+      event.preventDefault()
+      handleCommand(cmd)
+    }
+    return
+  }
 
   // Typora 无修饰键功能键：F3 查找下一个/上一个，F8 专注，F9 打字机，F11 全屏
   if (!mod && !event.altKey) {
@@ -1076,35 +1202,11 @@ async function loadFileFromUrl() {
   if (file) await loadPath(file)
 }
 
-// 统一的未保存确认框（Element Plus 风格）：返回 'save' | 'discard' | 'cancel'
-// 供「退出程序」与「关闭窗口守卫」两处复用，避免两套提示逻辑出现分歧。
-// 开启 distinguishCancelAndClose 后，点「不保存」抛 'cancel'，点 X / 按 Esc 抛 'close'。
-async function confirmUnsaved() {
-  try {
-    await ElMessageBox.confirm('当前文件有未保存的修改，是否保存？', '未保存的修改', {
-      type: 'warning',
-      confirmButtonText: '保存',
-      cancelButtonText: '不保存',
-      distinguishCancelAndClose: true,
-      closeOnClickModal: false,
-      customClass: 'unsaved-dialog'
-    })
-    return 'save'
-  } catch (action) {
-    return action === 'cancel' ? 'discard' : 'cancel'
-  }
-}
-
-// 菜单「退出程序」：先按未保存状态提示，确认后用 destroy 强制关闭（不触发 closeRequested，避免卡死）
+// 菜单「退出程序」：先按未保存状态提示（标签页模式下逐个检查未保存的标签），
+// 确认后用 destroy 强制关闭（不触发 closeRequested，避免卡死）
 async function quitApp() {
-  if (isDirty.value) {
-    const choice = await confirmUnsaved()
-    if (choice === 'cancel') return
-    if (choice === 'save') {
-      const saved = await saveFile()
-      if (!saved) return
-    }
-  }
+  const ok = await ensureAllSaved()
+  if (!ok) return
   try {
     const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow')
     isDirty.value = false
@@ -1125,18 +1227,15 @@ async function setupCloseGuard() {
     // 在 Windows WebView2 上，窗口处于「待关闭」状态时弹出的模态对话框可能死锁，
     // 导致 handler 永不结束、窗口卡关。这里改为脱离 handler 异步处理，最后用 destroy 强制关闭。
     unlistenClose = await win.onCloseRequested((event) => {
-      // 无未保存内容：直接放行关闭
-      if (!isDirty.value) return
+      // 无未保存内容：直接放行关闭（标签页模式检查所有标签）
+      const hasUnsaved = prefs.tabMode ? tabs.value.some((t) => t.dirty) : isDirty.value
+      if (!hasUnsaved) return
       // 有未保存内容：先阻止本次关闭，随后异步询问
       event.preventDefault()
       setTimeout(async () => {
         try {
-          const choice = await confirmUnsaved()
-          if (choice === 'cancel') return // 取消关闭：保持窗口编辑状态
-          if (choice === 'save') {
-            const saved = await saveFile()
-            if (!saved) return // 保存对话框被取消：保持窗口编辑状态
-          }
+          const ok = await ensureAllSaved()
+          if (!ok) return // 取消关闭 / 保存对话框被取消：保持窗口编辑状态
         } catch (_) {
           // 弹框异常：保持窗口，避免误关丢失内容
           return
@@ -1196,9 +1295,16 @@ onBeforeUnmount(() => {
   display: flex;
   min-height: 0;
 }
+.editor-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
 .writing-area {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   overflow-y: auto;
   background: var(--bg);
 }
