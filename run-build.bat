@@ -33,7 +33,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "OUT=%~dp0release-build"
+set "OUT=%~dp0build-release"
 set "SRC_EXE=%~dp0src-tauri\target\release\miaoTypora.exe"
 set "SETUP_EXE=%~dp0src-tauri\target\release\bundle\nsis\miaoTypora_2.1.0_x64-setup.exe"
 

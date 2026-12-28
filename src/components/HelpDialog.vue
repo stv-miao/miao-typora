@@ -214,7 +214,7 @@ const features = [
   flex: 0 0 48px;
   display: block;
   object-fit: cover;
-  border-radius: 12px;
+  border-radius: 11px;
   border: 1px solid var(--border);
 }
 .about-name { margin: 0; font-size: 20px; }
