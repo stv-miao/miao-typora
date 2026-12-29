@@ -212,10 +212,11 @@ button {
 .markdown-body tr:nth-child(even) td { background: var(--bg-soft); }
 .markdown-body img { max-width: 100%; border-radius: 5px; }
 .markdown-body hr {
-  height: 1px;
+  height: 2px;
   margin: 2em 0;
   border: 0;
-  background: var(--border);
+  border-radius: 1px;
+  background: var(--scrollbar-thumb);
 }
 .markdown-body input[type='checkbox'] { margin-right: 5px; }
 

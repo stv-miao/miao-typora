@@ -819,7 +819,7 @@ th, td { padding: 7px 12px; border: 1px solid #e4e7ed; text-align: left; }
 th { background: #f7f8fa; font-weight: 600; }
 tr:nth-child(even) td { background: #f7f8fa; }
 img { max-width: 100%; border-radius: 5px; }
-hr { height: 1px; margin: 2em 0; border: 0; background: #e4e7ed; }
+hr { height: 2px; margin: 2em 0; border: 0; border-radius: 1px; background: #b4bac6; }
 input[type='checkbox'] { margin-right: 5px; }
 ul.contains-task-list, ol.contains-task-list { list-style: none; padding-left: 0.7em; }
 li.task-list-item { list-style: none; }
@@ -1561,9 +1561,27 @@ ${titleHtml}${renderDocumentHtml(content.value)}
       // 等按回车（enterCodeBlock）或粘贴完整闭合代码块时再转成代码块。
       // 否则一输入 ``` 就立刻跳成代码编辑器，根本来不及输入语言，与 Typora 不符。
       const incompleteFence = detected === 'code' && !!parseFenceStart(source)
-      if (detected !== 'paragraph' && !incompleteFence) block.type = detected
+      if (detected !== 'paragraph' && !incompleteFence) {
+        block.type = detected
+        // 输入 --- / *** / ___ 自动转成水平分割线：下方补一个空段落并把光标移过去，
+        // 否则分割线块没有输入控件，光标会丢失，用户还得手动点下一行。
+        if (detected === 'hr') {
+          activateBelow(blocks.value, index)
+          return
+        }
+      }
     }
     syncContent()
+  }
+
+  // 在指定块下方准备一个空段落并把光标定位过去；下方已是空段落则直接复用，避免多出空行。
+  function activateBelow(list, index) {
+    const next = list[index + 1]
+    const nextIsBlank =
+      next && next.type === 'paragraph' && !String(next.source || '').trim()
+    if (!nextIsBlank) list.splice(index + 1, 0, makeBlock('paragraph', ''))
+    syncContent()
+    activateBlock(index + 1, 'start')
   }
 
   function updateCaret(payload) {
@@ -1982,11 +2000,30 @@ ${titleHtml}${renderDocumentHtml(content.value)}
       setBlockContent(index, next, type, caret)
       return
     }
-    const templates = {
-      'code-block': '```js\n// 代码\n```',
-      hr: '---'
+    if (cmd === 'hr') {
+      insertHorizontalRule(index)
+      return
     }
-    if (templates[cmd]) insertBlockWithSource(index + 1, templates[cmd])
+    if (cmd === 'code-block') insertBlockWithSource(index + 1, '```js\n// 代码\n```')
+  }
+
+  // 插入水平分割线：当前块是空段落时直接就地替换，否则插在当前块之后；
+  // 并在分割线下方补一个空段落、把光标定位过去，方便继续写作。
+  function insertHorizontalRule(index) {
+    const current = blocks.value[index]
+    if (!current) return
+    const isBlankParagraph =
+      current.type === 'paragraph' && !String(current.source || '').trim()
+    let hrIndex
+    if (isBlankParagraph) {
+      current.source = '---'
+      current.type = 'hr'
+      hrIndex = index
+    } else {
+      hrIndex = index + 1
+      blocks.value.splice(hrIndex, 0, makeBlock('hr', '---'))
+    }
+    activateBelow(blocks.value, hrIndex)
   }
 
   // 按「列 × 行」插入空表格块（对话框确认后调用）。
@@ -2227,6 +2264,7 @@ ${titleHtml}${renderDocumentHtml(content.value)}
     insertBlockAfter,
     insertBlockWithSource,
     enterCodeBlock,
+    insertHorizontalRule,
     insertTable,
     insertTableData,
     setBlockContent,
