@@ -13,9 +13,9 @@
  * 有一个贯穿全文件的概念：isTauri 判断当前是否运行在桌面壳里。浏览器预览模式下
  * 所有文件操作通过 requireTauri() 提示后短路，方便用 Vite 直接调试 UI。
  */
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, reactive, computed, watch, nextTick, h } from 'vue'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   parseBlocks, serializeBlocks, detectBlockType, makeBlock, parseFenceStart,
@@ -281,6 +281,20 @@ export function useEditor() {
     return /^[A-Za-z]:$/.test(dir) ? dir + s[idx] : dir
   }
 
+  // 保存 / 导出对话框的默认目录：优先当前文档所在目录，其次用户打开的文件夹，
+  // 避免对话框停在上一次使用过的无关目录，导致文件存到了用户没留意的地方。
+  function defaultSaveDir() {
+    return parentDirOf(currentPath.value) || folderPath.value || ''
+  }
+
+  // 文件大小格式化（用于导出成功提示）
+  function formatBytes(size) {
+    const n = Number(size) || 0
+    if (n < 1024) return `${n} B`
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+    return `${(n / 1024 / 1024).toFixed(2)} MB`
+  }
+
   // 文件面板的根目录：用户显式打开过文件夹则用它；否则跟随当前文件所在目录，
   // 这样直接打开单个 .md 时也能列出并搜索同目录（含子目录）下的所有 Markdown 文件。
   const fileRootPath = computed(() => folderPath.value || parentDirOf(currentPath.value))
@@ -523,8 +537,8 @@ export function useEditor() {
     { immediate: true }
   )
 
-  function notify(text, type = 'info') {
-    ElMessage({ message: text, type, duration: 2200 })
+  function notify(text, type = 'info', duration = 2200, options = {}) {
+    ElMessage({ message: text, type, duration, ...options })
   }
 
   function requireTauri() {
@@ -651,10 +665,7 @@ export function useEditor() {
    */
   async function openFile() {
     if (!requireTauri()) return
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'Markdown', extensions: ['md', 'markdown', 'txt'] }]
-    })
+    const selected = await invoke('pick_document')
     if (!selected) return
     // 标签页模式：直接在当前窗口新开一个标签页，不影响当前文档，无需覆盖前确认
     if (prefs.tabMode) {
@@ -674,7 +685,7 @@ export function useEditor() {
 
   async function openFolder() {
     if (!requireTauri()) return
-    const selected = await open({ directory: true, multiple: false })
+    const selected = await invoke('pick_folder', { title: '打开文件夹' })
     if (!selected) return
     folderPath.value = selected
     await refreshFolder()
@@ -690,10 +701,7 @@ export function useEditor() {
     if (!isTauri) return
     const seq = ++folderLoadSeq
     try {
-      const list = await invoke('list_markdown_files', {
-        dir: root,
-        recursive: true
-      })
+      const list = await invoke('list_markdown_files', { dir: root })
       if (seq === folderLoadSeq) files.value = list
     } catch (error) {
       if (seq !== folderLoadSeq) return
@@ -712,9 +720,10 @@ export function useEditor() {
     try {
       let path = currentPath.value
       if (!path || saveAs) {
-        const picked = await save({
-          defaultPath: currentName.value === '未命名文档' ? 'untitled.md' : currentName.value,
-          filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }]
+        const picked = await invoke('pick_save_path', {
+          fileName: currentName.value === '未命名文档' ? 'untitled.md' : currentName.value,
+          kind: 'md',
+          defaultDir: defaultSaveDir()
         })
         if (!picked) return false
         // 标签页模式下保存到另一个已打开标签页的路径会造成两个标签互相覆盖，直接拒绝
@@ -778,6 +787,9 @@ blockquote {
   background: rgba(76, 125, 255, 0.08);
   color: #5c6370;
   border-radius: 0 5px 5px 0;
+  /* 与编辑器内引用块一致：空引用也保持最小高度，不塌陷成一条 */
+  min-height: 2.4em;
+  box-sizing: border-box;
 }
 blockquote p:last-child { margin-bottom: 0; }
 ul, ol { margin: 0 0 1em; padding-left: 1.8em; }
@@ -809,6 +821,25 @@ tr:nth-child(even) td { background: #f7f8fa; }
 img { max-width: 100%; border-radius: 5px; }
 hr { height: 1px; margin: 2em 0; border: 0; background: #e4e7ed; }
 input[type='checkbox'] { margin-right: 5px; }
+ul.contains-task-list, ol.contains-task-list { list-style: none; padding-left: 0.7em; }
+li.task-list-item { list-style: none; }
+.task-list-checkbox {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  border: 1.5px solid #b6bdc9;
+  border-radius: 3px;
+  background: #ffffff;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+  vertical-align: -3px;
+}
+.task-list-checkbox.checked { background: #4c7dff; border-color: #4c7dff; }
 .hljs-comment, .hljs-quote { color: #1a9c5b; font-weight: 600; }
 .hljs-keyword, .hljs-literal, .hljs-type { color: #e0163d; }
 .hljs-string, .hljs-regexp, .hljs-addition { color: #0a58d6; font-weight: 500; }
@@ -855,20 +886,33 @@ input[type='checkbox'] { margin-right: 5px; }
       .replace(/"/g, '&quot;')
   }
 
+  // 读取数值型导出偏好：非法值回退默认并夹在合理区间，避免旧配置或手改 localStorage 导致异常
+  function prefNum(value, fallback, min, max) {
+    const n = Number(value)
+    if (!Number.isFinite(n)) return fallback
+    return Math.min(max, Math.max(min, n))
+  }
+
   // 生成自包含的 HTML 文档（含样式），用于导出与打印
   function buildDocumentHtml() {
     const title = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
+    const fontSize = Math.round(prefNum(prefs.htmlFontSize, 16, 12, 24))
+    const styleTag = prefs.htmlSelfContained
+      ? `<style>${EXPORT_CSS}${fontSize !== 16 ? `\n.markdown-body { font-size: ${fontSize}px; }` : ''}</style>\n`
+      : '<!-- 已关闭内嵌样式，仅导出正文内容 -->\n'
+    const titleHtml = prefs.htmlIncludeTitle
+      ? `<h1 class="export-doc-title">${escapeHtml(title)}</h1>\n`
+      : ''
     return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${escapeHtml(title)}</title>
-<style>${EXPORT_CSS}</style>
-</head>
+${styleTag}</head>
 <body>
 <article class="markdown-body">
-${renderDocumentHtml(content.value)}
+${titleHtml}${renderDocumentHtml(content.value)}
 </article>
 </body>
 </html>`
@@ -878,9 +922,10 @@ ${renderDocumentHtml(content.value)}
     if (!requireTauri()) return false
     try {
       const base = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
-      const picked = await save({
-        defaultPath: `${base}.html`,
-        filters: [{ name: 'HTML', extensions: ['html', 'htm'] }]
+      const picked = await invoke('pick_save_path', {
+        fileName: `${base}.html`,
+        kind: 'html',
+        defaultDir: defaultSaveDir()
       })
       if (!picked) return false
       await invoke('write_file', { path: picked, content: buildDocumentHtml() })
@@ -892,97 +937,464 @@ ${renderDocumentHtml(content.value)}
     }
   }
 
-  // 导出 PDF：把文档渲染为位图后按 A4 分页写入真正的 .pdf 文件，
-  // 通过保存对话框由用户指定位置，无需经过系统打印对话框。
-  async function exportPdf() {
-    if (!requireTauri()) return false
-    try {
-      const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
-        import('html2canvas'),
-        import('jspdf')
-      ])
-      notify('正在生成 PDF…', 'info')
+  // 导出进度：visible 控制全局遮罩显隐，percent 0-100，text 为当前阶段提示。
+  // busy 防止导出过程中重复触发（同一时刻只允许一个 html2canvas 任务）。
+  const exportProgress = reactive({ visible: false, busy: false, percent: 0, text: '' })
+  function updateExportProgress(percent, text) {
+    exportProgress.visible = true
+    exportProgress.percent = Math.max(0, Math.min(100, Math.round(percent)))
+    if (text !== undefined) exportProgress.text = text
+  }
+  function hideExportProgress() {
+    exportProgress.visible = false
+    exportProgress.percent = 0
+    exportProgress.text = ''
+  }
 
-      // 在主文档中创建离屏容器承载内容。html2canvas 对同源主 DOM 的截图兼容性
-      // 远好于 iframe（iframe 常因 srcdoc/canvas 跨域导致整页空白）。
-      const root = document.createElement('div')
-      root.id = 'miao-export-root'
-      root.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;padding:40px 24px;background:#fff;color:#2f3440;'
-      const style = document.createElement('style')
-      style.textContent = scopeExportCss(EXPORT_CSS, '#miao-export-root')
-      root.appendChild(style)
-      const article = document.createElement('article')
-      article.className = 'markdown-body'
-      article.innerHTML = renderDocumentHtml(content.value)
-      root.appendChild(article)
-      document.body.appendChild(root)
-      try {
-        // 等待图片（含 asset 协议的本地图片）加载完成，避免截到空白图。
-        const images = Array.from(root.querySelectorAll('img'))
-        await Promise.all(images.map((img) => img.complete
+  // 导出成功提示：展示文件大小与完整落盘路径，并提供「打开所在文件夹」快捷入口
+  function notifyPdfSuccess(written, picked) {
+    const savedPath = written?.path || picked
+    const savedSize = written?.bytes ?? 0
+    notify(
+      h('div', { class: 'export-toast' }, [
+        h('div', { class: 'export-toast-title' }, `已导出 PDF（${formatBytes(savedSize)}）`),
+        h('div', { class: 'export-toast-path' }, savedPath),
+        h('button', {
+          type: 'button',
+          class: 'export-toast-action',
+          onClick: () => { revealItemInDir(savedPath).catch(() => {}) }
+        }, '打开所在文件夹')
+      ]),
+      'success',
+      8000,
+      { customClass: 'export-result-toast', showClose: true }
+    )
+  }
+
+  // 使用浏览器打印导出矢量 PDF（偏好设置「导出 → PDF → 使用浏览器打印」）。
+  // 不经过 html2canvas：把渲染后的文档放进打印专用容器（屏幕下移出视口，
+  // 打印媒体下隐藏应用界面），由 WebView2 原生 Page.printToPDF 排版并分页，
+  // 文字保持矢量、可选中可搜索，体积通常比逐页位图小一个量级，也没有 canvas 内存占用。
+  async function exportPdfByBrowserPrint(picked) {
+    const PDF_PAGE_SIZES_IN = {
+      a4: [595.28 / 72, 841.89 / 72],
+      a3: [841.89 / 72, 1190.55 / 72],
+      letter: [612 / 72, 792 / 72]
+    }
+    const [paperWidth, paperHeight] = PDF_PAGE_SIZES_IN[prefs.pdfPageSize] || PDF_PAGE_SIZES_IN.a4
+    const marginIn = prefNum(prefs.pdfMargin, 36, 0, 96) / 72
+
+    const style = document.createElement('style')
+    style.textContent = [
+      scopeExportCss(EXPORT_CSS, '.miao-print-scope'),
+      // 屏幕下把打印容器移出视口，不影响当前编辑界面
+      `.miao-print-scope { position: fixed !important; left: -10000px; top: 0; width: 794px; max-width: none; margin: 0; padding: 0; z-index: -1; }`,
+      // 打印媒体下隐藏应用与所有浮层，只输出正文；分页交给 Chromium，标题不与正文分离
+      `@media print {
+        html, body { height: auto !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: visible !important; background: #fff !important; }
+        body > *:not(.miao-print-scope) { display: none !important; }
+        .miao-print-scope { position: static !important; left: auto !important; top: auto !important; width: auto !important; max-width: none !important; margin: 0 !important; padding: 0 !important; z-index: auto !important; }
+        .miao-print-scope h1, .miao-print-scope h2, .miao-print-scope h3,
+        .miao-print-scope h4, .miao-print-scope h5, .miao-print-scope h6 { break-after: avoid; }
+        .miao-print-scope img, .miao-print-scope tr { break-inside: avoid; }
+        .miao-print-scope pre, .miao-print-scope blockquote, .miao-print-scope table { break-inside: auto; }
+      }`
+    ].join('\n')
+    document.head.appendChild(style)
+
+    const host = document.createElement('div')
+    host.className = 'miao-print-scope'
+    const article = document.createElement('article')
+    article.className = 'markdown-body'
+    article.innerHTML = renderDocumentHtml(content.value)
+    // 打印时本地图片需要 webview 可加载的 asset 地址（导出的 HTML 仍保留原文相对路径）
+    article.querySelectorAll('img').forEach((img) => {
+      const raw = img.getAttribute('src') || ''
+      const resolved = resolveImageUrl(raw)
+      if (resolved && resolved !== raw) img.setAttribute('src', resolved)
+    })
+    host.appendChild(article)
+    document.body.appendChild(host)
+    try {
+      updateExportProgress(10, '正在准备打印内容…')
+      const images = Array.from(host.querySelectorAll('img'))
+      if (images.length) {
+        let loaded = 0
+        updateExportProgress(15, `正在加载图片 0/${images.length}…`)
+        await Promise.all(images.map((img) => (img.complete
           ? Promise.resolve()
           : new Promise((resolve) => {
             img.onload = resolve
             img.onerror = resolve
             setTimeout(resolve, 3000)
-          })))
-        await new Promise((resolve) => setTimeout(resolve, 100))
+          })).then(() => {
+          loaded += 1
+          updateExportProgress(15 + Math.round((loaded / images.length) * 25), `正在加载图片 ${loaded}/${images.length}…`)
+        })))
+      }
+      updateExportProgress(45, '正在使用浏览器打印生成 PDF…')
+      await nextTick()
+      const written = await invoke('pdf_print_to_file', {
+        path: picked,
+        options: {
+          paperWidth,
+          paperHeight,
+          marginTop: marginIn,
+          marginBottom: marginIn,
+          marginLeft: marginIn,
+          marginRight: marginIn
+        }
+      })
+      updateExportProgress(98, '正在写入文件…')
+      return written
+    } finally {
+      host.remove()
+      style.remove()
+    }
+  }
 
-        const canvas = await html2canvas(root, {
+  // 导出 PDF：按 A4 分页把内容分块渲染为位图后写入真正的 .pdf 文件，
+  // 通过保存对话框由用户指定位置，无需经过系统打印对话框。
+  //
+  // 关键点：
+  // 1) 不能把整篇文档一次交给 html2canvas 截成一张图 —— 文档过长时 canvas 高度
+  //    会超过 Chromium 上限（约 32767px，scale=2 下仅约 20 页 A4），超出后拿到
+  //    的 canvas 是空白的。这里先把顶层块按页高装进定高的「页容器」，再逐页截图。
+  // 2) PDF 的组装与落盘全部在后端流式完成：每页 canvas 编码成 JPEG 后立刻通过
+  //    IPC 原始字节通道交给 Rust 追加写入磁盘临时文件，前端内存里始终只有当前
+  //    页的图像（数百 KB），不再像 jsPDF 那样把整份 PDF（几百页可达上百 MB）
+  //    累积在 WebView2 里，导出结束后内存也能及时回落。
+  async function exportPdf() {
+    if (!requireTauri()) return false
+    if (exportProgress.busy) return false
+    exportProgress.busy = true
+    // 大对象引用统一提到外层，在 finally 中显式置空：导出过程中产生的 canvas
+    // 与页面 DOM 不再被闭包/调用栈拖住，帮助引擎尽早判定不可达并回收。
+    let host = null
+    let pages = []
+    let sessionOpen = false
+    let finished = false
+    try {
+      const base = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
+      // 先选保存位置：后端拿到授权路径后即可边渲染边流式写入临时文件，
+      // 不必等整份 PDF 在内存里组装完成再一次性写入，也避免渲染完才被用户取消。
+      const picked = await invoke('pick_save_path', {
+        fileName: `${base}.pdf`,
+        kind: 'pdf',
+        defaultDir: defaultSaveDir()
+      })
+      if (!picked) return false
+      // 偏好设置勾选「使用浏览器打印」时走矢量导出，不加载 html2canvas
+      if (prefs.pdfUseBrowserPrint) {
+        const written = await exportPdfByBrowserPrint(picked)
+        finished = true
+        notifyPdfSuccess(written, picked)
+        return true
+      }
+      updateExportProgress(0, '正在准备内容…')
+      const { default: html2canvas } = await import('html2canvas')
+      await invoke('pdf_begin', { path: picked })
+      sessionOpen = true
+
+      // 纸张尺寸（单位 pt）与 PDF 设置：读取偏好设置，非法值回退到原来的默认值
+      const PDF_PAGE_SIZES = {
+        a4: [595.28, 841.89],
+        a3: [841.89, 1190.55],
+        letter: [612, 792]
+      }
+      const [pageW, pageH] = PDF_PAGE_SIZES[prefs.pdfPageSize] || PDF_PAGE_SIZES.a4
+      const margin = prefNum(prefs.pdfMargin, 36, 0, 96)
+      const contentW = pageW - margin * 2
+      const contentH = pageH - margin * 2
+
+      // 排版基准：A4 + 36pt 边距时页宽为 842 CSS px（内容区 794px + 左右 24px 内边距）。
+      // cssToPt 固定为「A4 内容宽 / 842」，更换纸张或页边距时只改变每页可容纳的 CSS 宽度，
+      // 字号在 PDF 中的物理大小保持不变（大纸张放更多内容，而不是把字整体放大）。
+      const pagePadX = 24
+      const BASE_CSS_W = 842
+      const BASE_CONTENT_W = 595.28 - 36 * 2
+      const cssToPt = BASE_CONTENT_W / BASE_CSS_W
+      const pageCssW = Math.max(320, Math.round(contentW / cssToPt))
+      const pageMaxH = Math.floor(contentH / cssToPt)
+
+      const style = document.createElement('style')
+      style.textContent = scopeExportCss(EXPORT_CSS, '.miao-export-scope')
+      document.head.appendChild(style)
+
+      // 在主文档中创建离屏容器承载内容。html2canvas 对同源主 DOM 的截图兼容性
+      // 远好于 iframe（iframe 常因 srcdoc/canvas 跨域导致整页空白）。
+      host = document.createElement('div')
+      host.className = 'miao-export-scope'
+      host.style.cssText = [
+        'position:fixed', 'left:-10000px', 'top:0', `width:${pageCssW}px`,
+        'max-width:none', 'margin:0', 'padding:0', 'background:transparent', 'z-index:-1'
+      ].join(';')
+      const article = document.createElement('article')
+      article.className = 'markdown-body'
+      article.innerHTML = renderDocumentHtml(content.value)
+      host.appendChild(article)
+      document.body.appendChild(host)
+
+      try {
+        // 等待图片（含 asset 协议的本地图片）加载完成：图片高度会影响分页测量
+        const images = Array.from(host.querySelectorAll('img'))
+        if (images.length) {
+          let loadedImages = 0
+          updateExportProgress(3, `正在加载图片 0/${images.length}…`)
+          await Promise.all(images.map((img) => (img.complete
+            ? Promise.resolve()
+            : new Promise((resolve) => {
+              img.onload = resolve
+              img.onerror = resolve
+              setTimeout(resolve, 3000)
+            })).then(() => {
+            loadedImages += 1
+            updateExportProgress(3 + Math.round((loadedImages / images.length) * 5), `正在加载图片 ${loadedImages}/${images.length}…`)
+          })))
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        updateExportProgress(8, '正在排版分页…')
+        await nextTick()
+
+        const createPage = () => {
+          const el = document.createElement('div')
+          el.className = 'miao-export-page'
+          el.style.cssText = `width:${pageCssW}px;height:${pageMaxH}px;padding:0 ${pagePadX}px;overflow:hidden;background:#fff;box-sizing:border-box;`
+          return el
+        }
+        const isHeading = (node) => node.nodeType === 1 && /^H[1-6]$/.test(node.nodeName)
+
+        // 1) 把顶层块依次装页：当前页装不下就整块挪到下一页（不切在块中间）
+        const blocks = Array.from(article.childNodes).filter(
+          (node) => node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim())
+        )
+        article.remove()
+        let page = createPage()
+        host.appendChild(page)
+        for (const node of blocks) {
+          page.appendChild(node)
+          if (page.scrollHeight <= pageMaxH + 1) continue
+          if (page.childNodes.length === 1) continue // 单块本身超过一页，留给后面按页裁切
+          page.removeChild(node)
+          // 避免标题孤立在页尾：把页尾标题一起带到下一页
+          let moveAlong = null
+          const last = page.lastElementChild
+          if (last && isHeading(last) && page.childNodes.length > 1) {
+            moveAlong = last
+            page.removeChild(last)
+          }
+          page = createPage()
+          host.appendChild(page)
+          if (moveAlong) page.appendChild(moveAlong)
+          page.appendChild(node)
+        }
+        pages = Array.from(host.querySelectorAll('.miao-export-page'))
+
+        // 预估最终 PDF 页数：普通页按 1 页计，单块超页按可切出的段数计，用于渲染进度展示
+        const totalPages = Math.max(1, pages.reduce(
+          (n, el) => n + Math.max(1, Math.ceil(el.scrollHeight / pageMaxH)), 0
+        ))
+        // 渲染阶段进度区间 10% → 94%，按已完成页数线性推进
+        let donePages = 0
+        const renderPercent = () => 10 + Math.round((donePages / totalPages) * 84)
+        const showRenderProgress = (from, to) => {
+          const label = from === to
+            ? `正在渲染第 ${from}/${totalPages} 页…`
+            : `正在渲染第 ${from}–${to}/${totalPages} 页…`
+          updateExportProgress(renderPercent(), label)
+        }
+        updateExportProgress(10, `正在渲染（共 ${totalPages} 页）…`)
+        await nextTick()
+
+        // 2) 逐页截图：连续的普通页合并成一批，一次 html2canvas 后按页裁切
+        //    （单批 canvas 高度见 MAX_CANVAS_PX，避免超出浏览器上限）；
+        //    单块超页的「高页」单独展开后按页高纵向裁切。
+        // 截图倍率：默认 1.5（约 108 DPI，像素量为 2 倍的 56%）；可在「偏好设置 → 导出」调整
+        const CAPTURE_SCALE = prefNum(prefs.pdfScale, 1.5, 1, 2)
+        // 单张批量 canvas 高度控制在约 12000px（1.5 倍下约 6 页、像素内存约 56MB），
+        // 避免超出浏览器 canvas 高度上限并压低导出时的像素内存峰值。
+        const MAX_CANVAS_PX = 12000
+        // 同时限制单张 canvas 的总像素面积，避免 A3 等更宽的纸张让批次像素内存膨胀
+        const MAX_CANVAS_PIXELS = 16 * 1024 * 1024
+        // JPEG 质量默认 0.85：正文与代码文字边缘仍清晰，体积明显小于 0.92
+        const JPEG_QUALITY = prefNum(prefs.pdfJpegQuality, 0.85, 0.3, 1)
+        // 每页在 canvas 中的整数像素高度与宽度：切片与批次都按它对齐，避免倍率非整数时出现半像素行
+        const pagePxW = Math.round(pageCssW * CAPTURE_SCALE)
+        const pagePxH = Math.round(pageMaxH * CAPTURE_SCALE)
+        const batchMaxPages = Math.min(
+          Math.max(1, Math.floor(MAX_CANVAS_PX / pagePxH)),
+          Math.max(1, Math.floor(MAX_CANVAS_PIXELS / (pagePxW * pagePxH)))
+        )
+        // canvas 的像素内存（backing store）不会随 JS 变量失效立即释放，要等 GC；
+        // 批量导出时每张整页 canvas 都是十几 MB，必须显式清零尺寸，把内存马上交还。
+        const releaseCanvas = (canvas) => {
+          if (canvas) {
+            canvas.width = 0
+            canvas.height = 0
+          }
+        }
+        // 把单页 canvas 编码成 JPEG 后立刻交给后端追加到 PDF 文件：
+        // 前端内存里始终只有当前这一页的图像字节（数百 KB），不再像 jsPDF
+        // 那样把整份文档的图像累计在 JS 内存直到最后 output()。
+        const addPageImage = async (canvas, hCss) => {
+          const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY))
+          if (!blob) throw new Error('页面渲染失败，无法生成 PDF')
+          const jpeg = new Uint8Array(await blob.arrayBuffer())
+          // 原始字节走 IPC 的 application/octet-stream 通道，页面参数放请求头
+          await invoke('pdf_append_page', jpeg, {
+            headers: {
+              'x-page-width': String(contentW),
+              'x-page-height': (hCss * cssToPt).toFixed(3),
+              'x-page-x': String(margin),
+              'x-page-y': String(margin)
+            }
+          })
+          donePages += 1
+          // 不改 text：保留「正在渲染第 x 页」直到下一段开始，只推进进度条
+          updateExportProgress(renderPercent())
+        }
+        // html2canvas 每次截图都会把整个 document 克隆进一个隐藏 iframe，并对克隆到的
+        // 每个元素调用 3 次 getComputedStyle。默认会连 #app 整个界面和 host 里尚未截的
+        // 上百页容器一起克隆 —— 580 页文档会克隆数百页 DOM 近百次，产生大量临时对象，
+        // 把 WebView2 渲染进程的堆撑到数百 MB，且导出后长时间不回落。
+        // 这里用 ignoreElements 把克隆范围收窄为「<head>（样式表）+ 目标元素的祖先链 +
+        // 目标子树」，其余界面和其它页容器直接跳过，渲染结果不变但分配量大幅下降。
+        const captureOptionsFor = (target) => ({
           backgroundColor: '#ffffff',
-          scale: 2,
+          scale: CAPTURE_SCALE,
           useCORS: true,
           logging: false,
-          windowWidth: 794,
-          width: root.scrollWidth,
-          height: root.scrollHeight
+          windowWidth: pageCssW,
+          ignoreElements: (el) => {
+            if (el === target || target.contains(el) || el.contains(target)) return false
+            if (el.nodeName === 'HEAD' || (el.closest && el.closest('head'))) return false
+            return true
+          }
         })
 
-        const pdf = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' })
-        const pageW = pdf.internal.pageSize.getWidth()
-        const pageH = pdf.internal.pageSize.getHeight()
-        const margin = 36
-        const contentW = pageW - margin * 2
-        const contentH = pageH - margin * 2
-        const scale = contentW / canvas.width
-        const sliceH = Math.max(1, Math.floor(contentH / scale))
+        let index = 0
+        while (index < pages.length) {
+          const pageEl = pages[index]
+          const totalH = pageEl.scrollHeight
+          if (totalH > pageMaxH + 1) {
+            // 超长代码块 / 表格等单块内容：先把容器高度撑开再按 y 偏移分段裁剪
+            pageEl.style.height = `${totalH}px`
+            pageEl.style.overflow = 'visible'
+            for (let offset = 0; offset < totalH; offset += pageMaxH) {
+              const hCss = Math.min(pageMaxH, totalH - offset)
+              showRenderProgress(donePages + 1, donePages + 1)
+              await nextTick()
+              const canvas = await html2canvas(pageEl, {
+                ...captureOptionsFor(pageEl),
+                x: 0,
+                y: offset,
+                width: pageCssW,
+                height: hCss
+              })
+              try {
+                await addPageImage(canvas, hCss)
+              } finally {
+                releaseCanvas(canvas)
+              }
+            }
+            pageEl.style.height = `${pageMaxH}px`
+            pageEl.style.overflow = 'hidden'
+            // 已截完的页立即移出文档并断开引用，让 Blink 尽早回收这部分 DOM
+            pages[index] = null
+            pageEl.remove()
+            index += 1
+            continue
+          }
 
-        let y = 0
-        let first = true
-        while (y < canvas.height) {
-          const h = Math.min(sliceH, canvas.height - y)
-          const slice = document.createElement('canvas')
-          slice.width = canvas.width
-          slice.height = h
-          const ctx = slice.getContext('2d')
-          ctx.fillStyle = '#ffffff'
-          ctx.fillRect(0, 0, slice.width, slice.height)
-          ctx.drawImage(canvas, 0, y, canvas.width, h, 0, 0, canvas.width, h)
-          if (!first) pdf.addPage()
-          first = false
-          pdf.addImage(slice.toDataURL('image/jpeg', 0.92), 'JPEG', margin, margin, contentW, h * scale)
-          y += h
+          // 收集连续的正常页（遇到高页就停，保证同一批里页高完全一致）
+          const run = []
+          while (index < pages.length && run.length < batchMaxPages) {
+            const el = pages[index]
+            if (el.scrollHeight > pageMaxH + 1) break
+            run.push(el)
+            index += 1
+          }
+          if (run.length === 1) {
+            showRenderProgress(donePages + 1, donePages + 1)
+            await nextTick()
+            const canvas = await html2canvas(run[0], {
+              ...captureOptionsFor(run[0]),
+              width: pageCssW,
+              height: pageMaxH
+            })
+            try {
+              await addPageImage(canvas, pageMaxH)
+            } finally {
+              releaseCanvas(canvas)
+            }
+            run[0].remove()
+            pages[index - 1] = null
+            continue
+          }
+          // 整批挪进临时容器再截图，html2canvas 只需解析这一批的 DOM
+          const startIndex = index - run.length
+          const batch = document.createElement('div')
+          batch.style.cssText = 'margin:0;padding:0;'
+          run.forEach((el) => batch.appendChild(el))
+          host.appendChild(batch)
+          showRenderProgress(donePages + 1, donePages + run.length)
+          await nextTick()
+          const canvas = await html2canvas(batch, {
+            ...captureOptionsFor(batch),
+            width: pageCssW,
+            height: pageMaxH * run.length
+          })
+          try {
+            for (let y0 = 0; y0 < canvas.height; y0 += pagePxH) {
+              const hPx = Math.min(pagePxH, canvas.height - y0)
+              const slice = document.createElement('canvas')
+              slice.width = canvas.width
+              slice.height = hPx
+              const ctx = slice.getContext('2d')
+              ctx.fillStyle = '#ffffff'
+              ctx.fillRect(0, 0, slice.width, slice.height)
+              ctx.drawImage(canvas, 0, y0, canvas.width, hPx, 0, 0, canvas.width, hPx)
+              try {
+                await addPageImage(slice, hPx / CAPTURE_SCALE)
+              } finally {
+                releaseCanvas(slice)
+              }
+            }
+          } finally {
+            releaseCanvas(canvas)
+            batch.remove()
+          }
+          // 该批页容器已随 batch 移出文档，清掉数组引用让这部分 DOM 能立刻被回收
+          for (let i = startIndex; i < index; i++) pages[i] = null
+          run.length = 0
         }
 
-        const bytes = pdf.output('arraybuffer')
-        const base = currentName.value.replace(/\.(md|markdown)$/i, '') || '未命名文档'
-        const picked = await save({
-          defaultPath: `${base}.pdf`,
-          filters: [{ name: 'PDF', extensions: ['pdf'] }]
-        })
-        if (!picked) return false
-        await invoke('write_binary_file', {
-          path: picked,
-          data: Array.from(new Uint8Array(bytes))
-        })
-        notify('导出 PDF 成功', 'success')
+        updateExportProgress(95, '正在完成 PDF 文件…')
+        await nextTick()
+        // 后端写完 trailer 与交叉引用表、原子改名并回读校验后返回真实路径与大小
+        const written = await invoke('pdf_finish')
+        finished = true
+        sessionOpen = false
+        notifyPdfSuccess(written, picked)
         return true
       } finally {
-        root.remove()
+        host?.remove()
+        style.remove()
+        // 断掉仍指向大对象的引用（页面 DOM 等），让 GC 在下一轮就能回收
+        pages.length = 0
+        host = null
       }
     } catch (error) {
+      // 出错时让后端关闭并删除未写完的临时 PDF，避免留下半成品
+      if (sessionOpen && !finished) await invoke('pdf_cancel').catch(() => {})
       notify(String(error), 'error')
       return false
+    } finally {
+      hideExportProgress()
+      exportProgress.busy = false
+      // 导出结束后请后端通知 WebView2 主动回收渲染进程内存：
+      // V8 / Blink 不会立即把空闲页归还系统，任务管理器里会长时间维持高水位
+      if (finished) invoke('release_webview_memory').catch(() => {})
     }
   }
 
@@ -1648,10 +2060,7 @@ ${renderDocumentHtml(content.value)}
   async function insertImage() {
     if (!requireTauri()) return null
     try {
-      const picked = await open({
-        multiple: false,
-        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }]
-      })
+      const picked = await invoke('pick_image')
       if (!picked) return null
 
       const alt = String(picked).split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || '图片'
@@ -1796,6 +2205,7 @@ ${renderDocumentHtml(content.value)}
     saveFile,
     exportHtml,
     exportPdf,
+    exportProgress,
     newFile,
     refreshFolder,
     recentFiles,

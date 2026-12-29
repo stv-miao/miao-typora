@@ -9,7 +9,6 @@
     "core:default",
     "core:window:allow-destroy",
     "core:window:allow-get-all-windows",
-    "opener:default",
-    "dialog:default"
+    "opener:default"
   ]
 }

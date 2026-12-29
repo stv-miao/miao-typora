@@ -12,6 +12,7 @@
  *    内存中的 prefs.aiModels[].apiKey 仍照常读写，调用方无感知。
  */
 import { reactive, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 
 const STORAGE_KEY = 'miao-typora:preferences'
 
@@ -45,15 +46,24 @@ export const DEFAULT_PREFERENCES = {
   aiActiveModelId: '',               // 当前选用的模型 id（单选）
   // 通用
   showLineNumbers: false,
-  spellCheck: false
+  spellCheck: false,
+  // 导出 - PDF
+  pdfPageSize: 'a4',                 // 纸张：a4 / a3 / letter
+  pdfMargin: 36,                     // 页边距（pt）
+  pdfUseBrowserPrint: false,         // 使用浏览器打印：开启后走 WebView2 原生矢量 PDF（体积小、文字可选中）
+  pdfScale: 1.5,                     // 渲染倍率（约 108 DPI）
+  pdfJpegQuality: 0.85,              // 每页 JPEG 质量（0-1）
+  // 导出 - HTML
+  htmlSelfContained: true,           // 内嵌样式（自包含 HTML）
+  htmlIncludeTitle: false,           // 正文顶部插入文档标题
+  htmlFontSize: 16                   // 正文字号（px）
 }
 
 function hasTauri() {
   return typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
 }
 
-async function invokeSecret(cmd, args) {
-  const { invoke } = await import('@tauri-apps/api/core')
+function invokeSecret(cmd, args) {
   return invoke(cmd, args)
 }
 
@@ -87,7 +97,14 @@ const prefs = reactive(load())
 
 // 已与凭据库同步过的密钥快照：modelId -> apiKey，用来跳过无变化的写入
 const syncedKeys = new Map()
+// 启动时从凭据库读取失败的模型：其凭据库现状未知，空 Key 时不贸然删除已有凭据
+const unknownKeyIds = new Set()
 let keySyncTimer = null
+// 启动密钥初始化（迁移 + 恢复）的 Promise：同步与生成都要等它完成，
+// 避免内存中的 apiKey 还是空串时被当成「用户清空」而误删凭据库里的 Key。
+let keysReady = Promise.resolve()
+// 重置偏好时若要求保留凭据库内容，下一次 syncKeys 跳过对已移除模型凭据的删除
+let keepOrphanSecrets = false
 
 /** 把当前 prefs.aiModels 中的 apiKey 增量同步到系统凭据库（防抖，避免每个按键都 invoke）。 */
 function scheduleKeySync() {
@@ -100,11 +117,16 @@ function scheduleKeySync() {
 }
 
 async function syncKeys() {
+  await keysReady
   const models = prefs.aiModels || []
+  const skipOrphans = keepOrphanSecrets
+  keepOrphanSecrets = false
   // 删除已被移除模型的凭据
   for (const id of [...syncedKeys.keys()]) {
     if (!models.some((m) => m.id === id)) {
       syncedKeys.delete(id)
+      unknownKeyIds.delete(id)
+      if (skipOrphans) continue
       try {
         await invokeSecret('secret_delete', { account: id })
       } catch (_) { /* 凭据库不可用时忽略 */ }
@@ -113,10 +135,13 @@ async function syncKeys() {
   for (const model of models) {
     const key = model.apiKey || ''
     if (syncedKeys.has(model.id) && syncedKeys.get(model.id) === key) continue
+    // 启动时未能确认凭据库现状的模型：空 Key 不能当作「删除」，跳过等待下次读取
+    if (!key && unknownKeyIds.has(model.id)) continue
     try {
       if (key) await invokeSecret('secret_set', { account: model.id, value: key })
       else await invokeSecret('secret_delete', { account: model.id })
       syncedKeys.set(model.id, key)
+      unknownKeyIds.delete(model.id)
     } catch (error) {
       // 凭据库不可用（或浏览器预览模式）：密钥只保留在当前会话内存，不回退明文存储
       console.warn('[preferences] 同步 API Key 到系统凭据库失败:', error)
@@ -142,6 +167,7 @@ async function initKeys() {
       syncedKeys.set(model.id, key)
     } catch (error) {
       // 凭据库不可用：保留内存值，但仍从 localStorage 抹除
+      unknownKeyIds.add(model.id)
       console.warn('[preferences] 迁移 API Key 到系统凭据库失败:', error)
     }
   }
@@ -153,8 +179,11 @@ async function initKeys() {
       if (value) {
         model.apiKey = value
         syncedKeys.set(model.id, value)
+      } else {
+        syncedKeys.set(model.id, '')
       }
     } catch (error) {
+      unknownKeyIds.add(model.id)
       console.warn('[preferences] 从系统凭据库读取 API Key 失败:', error)
     }
   }
@@ -180,14 +209,34 @@ watch(
 )
 
 if (hasTauri()) {
-  initKeys()
+  keysReady = initKeys().catch((error) => {
+    console.warn('[preferences] 初始化 API Key 失败:', error)
+  })
+}
+
+/** 供 AI 调用前等待：确保启动时的密钥迁移/恢复已完成，避免发送空 Key。 */
+export function whenKeysReady() {
+  return keysReady
 }
 
 export function usePreferences() {
-  // 恢复默认：原地写回默认值对象，触发上面的 watch 自动持久化。
-  // 深拷贝一份，避免列表项（如 aiModels）被原地增删时污染 DEFAULT_PREFERENCES。
-  function resetAll() {
+  /**
+   * 恢复默认：原地写回默认值对象，触发上面的 watch 自动持久化。
+   * 深拷贝一份，避免列表项（如 aiModels）被原地增删时污染 DEFAULT_PREFERENCES。
+   * 默认保留系统凭据库中的 API Key（删除后不可恢复），只有调用方在用户明确确认后
+   * 才传 clearSecrets: true 一并清理。
+   */
+  async function resetAll({ clearSecrets = false } = {}) {
+    await keysReady
+    if (!clearSecrets) keepOrphanSecrets = true
     Object.assign(prefs, JSON.parse(JSON.stringify(DEFAULT_PREFERENCES)))
+    if (clearSecrets) {
+      if (keySyncTimer) {
+        clearTimeout(keySyncTimer)
+        keySyncTimer = null
+      }
+      await syncKeys()
+    }
   }
   return { prefs, resetAll }
 }

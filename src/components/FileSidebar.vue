@@ -6,7 +6,7 @@
  * 最近一个仍可见的祖先（visibleActiveIndex），避免高亮消失。
  * 本组件纯展示 + 转发事件，文件加载与标题跳转都由父组件 useEditor 处理。
  */
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 
 const props = defineProps({
   mode: { type: String, default: 'files' },
@@ -16,6 +16,7 @@ const props = defineProps({
   currentPath: { type: String, default: '' },
   folderPath: { type: String, default: '' },
   searchQuery: { type: String, default: '' },
+  docKey: { type: String, default: '' },
   outlineCollapsible: { type: Boolean, default: true }
 })
 
@@ -88,16 +89,36 @@ function toggleCollapse(node) {
   collapsed.value = next
 }
 
-function toggleAll() {
+// 把所有含子节点的标题收进折叠集合
+function collapseAllNodes() {
   const next = new Set()
-  if (!allCollapsed.value) {
-    const collect = (nodes) => nodes.forEach((n) => {
-      if (n.children.length) next.add(n.index)
-      collect(n.children)
-    })
-    collect(outlineTree.value)
-  }
+  const collect = (nodes) => nodes.forEach((n) => {
+    if (n.children.length) next.add(n.index)
+    collect(n.children)
+  })
+  collect(outlineTree.value)
   collapsed.value = next
+}
+
+// 默认折叠：首次出现大纲、切换文档时，把所有含子节点的标题收起（用户仍可手动展开/折叠）
+watch(
+  () => props.docKey,
+  () => collapseAllNodes(),
+  { immediate: true }
+)
+watch(
+  () => props.headings.length,
+  (len, prev) => {
+    if (len > 0 && !prev) collapseAllNodes()
+  }
+)
+
+function toggleAll() {
+  if (allCollapsed.value) {
+    collapsed.value = new Set()
+    return
+  }
+  collapseAllNodes()
 }
 </script>
 

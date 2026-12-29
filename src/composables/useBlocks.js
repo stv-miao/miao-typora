@@ -109,6 +109,52 @@ md.inline.ruler.before('text', 'underline', underlineRule)
 md.renderer.rules.underline_open = () => '<u>'
 md.renderer.rules.underline_close = () => '</u>'
 
+/**
+ * 任务列表（GitHub 风格 "- [ ] / - [x]"）。
+ * markdown-it 默认不识别，导出 HTML / PDF 时会退化成带字面 "[x]" 的圆点列表。
+ * 在 inline 解析后扫描「列表项的首个段落」：开头是 [ ] / [x] / [X] 就摘掉前缀，
+ * 换成自绘的复选框 span（不用原生 <input>：跨主题样式不可控，html2canvas 对
+ * 原生表单控件也渲染不稳定）。同时给 li / 所属列表打上类名供 CSS 去掉圆点。
+ */
+function taskListRule(state) {
+  const tokens = state.tokens
+  const stack = []
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (t.type === 'bullet_list_open' || t.type === 'ordered_list_open') {
+      stack.push(t)
+      continue
+    }
+    if (t.type === 'bullet_list_close' || t.type === 'ordered_list_close') {
+      stack.pop()
+      continue
+    }
+    if (t.type !== 'inline' || stack.length === 0) continue
+    // 仅处理列表项的第一个段落：list_item_open → paragraph_open → inline
+    const pOpen = tokens[i - 1]
+    const liOpen = tokens[i - 2]
+    if (!pOpen || pOpen.type !== 'paragraph_open' || !liOpen || liOpen.type !== 'list_item_open') continue
+    const first = t.children && t.children[0]
+    if (!first || first.type !== 'text') continue
+    const m = /^[ \t]*\[([ xX])\](?:[ \t]+|$)/.exec(first.content)
+    if (!m) continue
+    const rest = first.content.slice(m[0].length)
+    if (rest) first.content = rest
+    else t.children.shift()
+    const checked = m[1].toLowerCase() === 'x'
+    const box = new state.Token('task_list_checkbox', 'span', 0)
+    box.content = `<span class="task-list-checkbox${checked ? ' checked' : ''}">${checked ? '✓' : ''}</span>`
+    t.children.unshift(box)
+    liOpen.attrJoin('class', 'task-list-item')
+    const listToken = stack[stack.length - 1]
+    if (!/\bcontains-task-list\b/.test(listToken.attrGet('class') || '')) {
+      listToken.attrJoin('class', 'contains-task-list')
+    }
+  }
+}
+md.core.ruler.after('inline', 'task_lists', taskListRule)
+md.renderer.rules.task_list_checkbox = (tokens, idx) => tokens[idx].content
+
 /** 代码块语言下拉框的候选列表（value 即写进围栏首行的语言标识）。 */
 export const CODE_LANGUAGES = [
   'text', 'css', 'scss', 'less', 'html', 'xml', 'javascript', 'typescript',
@@ -240,30 +286,36 @@ function restoreBr(html) {
 }
 
 export function renderBlockSource(source) {
-  const src = protectBr(source || '')
-  // 引用块：每行一个「> 」的软换行在 breaks:false 下会被 markdown-it 折叠成一行，
-  // 导致退出编辑后引用「压缩」成一行、点进去又变回多行。这里把连续引用行之间
-  // 的换行补成 markdown 硬换行（行尾两个空格），渲染出的 <br> 与编辑态多行高度一致。
-  const rendered = isQuoteSource(src) ? md.render(quoteHardBreaks(src)) : md.render(src)
-  return restoreBr(rewriteImages(rendered))
+  const src = protectBr(hardenQuotes(source || ''))
+  return restoreBr(rewriteImages(md.render(src)))
 }
 
-// 判断是否为纯引用块：至少一行以 > 开头，且所有非空行都以 > 开头
-function isQuoteSource(src) {
-  const lines = src.split('\n').filter((l) => l.trim())
-  return lines.length > 0 && lines.every((l) => /^\s*>/.test(l))
-}
-
-// 把引用块内相邻引用行之间的软换行转成硬换行（行尾补两个空格）。
-// 空引用行（"> " / ">"）在 markdown-it 里是「段落分隔符」，会被折叠成 <p> 间距
-// 甚至直接丢弃，导致编辑态里的回车空行在渲染态消失/压缩。用零宽空格占位并补硬
-// 换行，让它渲染成一个真实空行 —— 每个源码行精确对应一个视觉行，与编辑态一致。
+// 引用块内每行源码在 breaks:false 下会被 markdown-it 折叠成一行，空引用行（"> " / ">"）
+// 还会被当成段落分隔符，导致编辑器里逐行回车的内容在渲染/导出时挤成一段或行距异常。
+// 这里统一给每个引用行补行尾两个空格变成硬换行，空引用行用零宽空格占位，
+// 让它精确渲染成一个真实空行 —— 每个源码行对应一个视觉行，与编辑态一致。
+// 导出 HTML / PDF、AI 结果预览、块渲染态共用这一套处理。
+// 围栏代码块（含引用内嵌套的围栏）跳过，避免给代码正文补上两个空格。
 const ZWSP = '\u200B'
-function quoteHardBreaks(src) {
-  return src.split('\n').map((line) => {
+function hardenQuotes(markdown) {
+  let fence = null // 处于围栏代码块中：{ ch, len }
+  return (markdown || '').split('\n').map((line) => {
+    const quoted = /^\s*>/.test(line)
+    const inner = quoted ? line.replace(/^\s*>\s?/, '') : line
+    const fm = /^\s*(`{3,}|~{3,})(.*)$/.exec(inner)
+    if (fence) {
+      if (fm && fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) {
+        fence = null
+      }
+      return line
+    }
+    if (fm) {
+      fence = { ch: fm[1][0], len: fm[1].length }
+      return line
+    }
+    if (!quoted) return line
     if (/^\s*>\s*$/.test(line)) return `> ${ZWSP}  `
-    if (/^\s*>/.test(line)) return line + '  '
-    return line
+    return line + '  '
   }).join('\n')
 }
 
@@ -277,8 +329,9 @@ export function renderInlineText(text) {
 
 // 渲染整篇 Markdown 为 HTML（导出用）。不注入 imageResolver 的 asset 地址，
 // 保留原文的图片路径，使导出的文件可在任意环境按相对路径定位图片。
+// 引用块同样走 hardenQuotes：否则导出后多行引用会被 markdown-it 折叠成一行。
 export function renderDocumentHtml(markdown) {
-  return restoreBr(md.render(protectBr(markdown || '')))
+  return restoreBr(md.render(protectBr(hardenQuotes(markdown || ''))))
 }
 
 /**

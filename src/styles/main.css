@@ -116,6 +116,31 @@ button {
 .markdown-body ol { margin: 0 0 1em; padding-left: 1.8em; }
 .markdown-body li { margin: 0.2em 0; }
 .markdown-body li > p { margin-bottom: 0.3em; }
+/* 任务列表：去掉圆点，改用自绘复选框（与导出 PDF 的样式一致） */
+.markdown-body ul.contains-task-list,
+.markdown-body ol.contains-task-list { list-style: none; padding-left: 0.7em; }
+.markdown-body li.task-list-item { list-style: none; }
+.markdown-body .task-list-checkbox {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  border: 1.5px solid var(--text-soft, #888);
+  border-radius: 3px;
+  background: transparent;
+  color: transparent;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+  vertical-align: -3px;
+}
+.markdown-body .task-list-checkbox.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
 .markdown-body code {
   padding: 0.15em 0.4em;
   border-radius: 4px;
@@ -257,3 +282,43 @@ html.dark .hljs-attr-value { color: #d2a8ff; }
   min-width: 86px;
   border-radius: 7px;
 }
+
+/* 导出成功提示：展示完整落盘路径 +「打开所在文件夹」快捷入口 */
+.export-result-toast {
+  align-items: flex-start;
+  max-width: min(560px, 86vw);
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+.export-result-toast .el-message__content {
+  min-width: 0;
+}
+.export-toast {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.export-toast-title {
+  font-weight: 600;
+  line-height: 1.5;
+}
+.export-toast-path {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-soft);
+  word-break: break-all;
+}
+.export-toast-action {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.export-toast-action:hover { opacity: 0.8; }

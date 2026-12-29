@@ -2,10 +2,10 @@
 /**
  * 偏好设置弹窗。左侧导航 + 右侧分节表单，通过 v-model 直接修改父级传入的 prefs 对象
  * （该对象是 usePreferences 的单例 reactive，改动会被 watch 自动持久化，无需「保存」按钮）。
- * 目前「文件/常规/编辑器/图像」有实际内容，其余分类是占位，等待后续实现。
+ * 目前「常规/文件/编辑器/图像/智能助手/导出」有实际内容；其余占位分类已在 sections 中注释掉。
  */
 import { ref } from 'vue'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { invoke } from '@tauri-apps/api/core'
 
 const props = defineProps({
   visible: { type: Boolean, default: false },
@@ -20,13 +20,42 @@ const sections = [
   { key: 'editor', label: '编辑器' },
   { key: 'image', label: '图像' },
   { key: 'assistant', label: '智能助手' },
-  { key: 'markdown', label: 'Markdown' },
-  { key: 'export', label: '导出' },
-  { key: 'appearance', label: '外观' },
-  { key: 'general-advanced', label: '通用' }
+  { key: 'export', label: '导出' }
+  // 以下为尚未实现的占位分类，暂时注释掉，待实现后再恢复：
+  // { key: 'markdown', label: 'Markdown' },
+  // { key: 'appearance', label: '外观' },
+  // { key: 'general-advanced', label: '通用' }
 ]
 
 const active = ref('file')
+
+// 导出分类：左侧选导出类型，右侧显示对应设置
+const exportType = ref('pdf')
+const pdfPageSizeOptions = [
+  { value: 'a4', label: 'A4（210 × 297 mm）' },
+  { value: 'a3', label: 'A3（297 × 420 mm）' },
+  { value: 'letter', label: 'Letter（8.5 × 11 in）' }
+]
+const pdfMarginOptions = [
+  { value: 24, label: '窄（24 pt）' },
+  { value: 36, label: '标准（36 pt）' },
+  { value: 48, label: '宽（48 pt）' }
+]
+const pdfScaleOptions = [
+  { value: 1, label: '标准（1×，约 72 DPI，体积最小）' },
+  { value: 1.5, label: '推荐（1.5×，约 108 DPI）' },
+  { value: 2, label: '高清（2×，约 144 DPI，体积最大）' }
+]
+const pdfQualityOptions = [
+  { value: 0.75, label: '较小（0.75，体积更小）' },
+  { value: 0.85, label: '标准（0.85）' },
+  { value: 0.92, label: '较高（0.92，画质更好）' }
+]
+const htmlFontSizeOptions = [
+  { value: 14, label: '小（14px）' },
+  { value: 16, label: '标准（16px）' },
+  { value: 18, label: '大（18px）' }
+]
 
 const startupOptions = [
   { value: 'open-restore', label: '打开并恢复' },
@@ -63,7 +92,8 @@ const imageHints = {
 
 async function chooseImageFolder() {
   try {
-    const picked = await openDialog({ directory: true, multiple: false })
+    // 文件夹选择已收口到后端：选中目录会登记进授权表，刷新后仍可写入图片
+    const picked = await invoke('pick_folder', { title: '选择图片保存目录' })
     if (picked) props.prefs.imagePath = picked
   } catch (_) {
     // 浏览器预览模式无法选择文件夹，忽略
@@ -428,6 +458,108 @@ function selectAiModel(id) {
             </div>
           </section>
 
+          <!-- 导出 -->
+          <section v-else-if="active === 'export'" class="pref-section">
+            <h2>导出</h2>
+            <div class="export-layout">
+              <aside class="export-types">
+                <div class="export-types-title">导出类型</div>
+                <button
+                  type="button"
+                  class="export-type-btn"
+                  :class="{ active: exportType === 'pdf' }"
+                  @click="exportType = 'pdf'"
+                >PDF</button>
+                <button
+                  type="button"
+                  class="export-type-btn"
+                  :class="{ active: exportType === 'html' }"
+                  @click="exportType = 'html'"
+                >HTML</button>
+              </aside>
+
+              <div class="export-panel">
+                <template v-if="exportType === 'pdf'">
+                  <h3>PDF 设置</h3>
+                  <div class="pref-row">
+                    <label class="pref-label">页面大小</label>
+                    <div class="pref-control">
+                      <select v-model="prefs.pdfPageSize">
+                        <option v-for="o in pdfPageSizeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="pref-row">
+                    <label class="pref-label">页边距</label>
+                    <div class="pref-control">
+                      <select v-model="prefs.pdfMargin">
+                        <option v-for="o in pdfMarginOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="pref-row">
+                    <label class="pref-label">生成方式</label>
+                    <div class="pref-control">
+                      <label class="pref-check">
+                        <input type="checkbox" v-model="prefs.pdfUseBrowserPrint" />
+                        <span>使用浏览器打印（矢量 PDF，体积小、文字可选中）</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="pref-row">
+                    <label class="pref-label">清晰度</label>
+                    <div class="pref-control">
+                      <select v-model="prefs.pdfScale" :disabled="prefs.pdfUseBrowserPrint">
+                        <option v-for="o in pdfScaleOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="pref-row">
+                    <label class="pref-label">图片质量</label>
+                    <div class="pref-control">
+                      <select v-model="prefs.pdfJpegQuality" :disabled="prefs.pdfUseBrowserPrint">
+                        <option v-for="o in pdfQualityOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <p v-if="prefs.pdfUseBrowserPrint" class="pref-hint inline">「使用浏览器打印」由 WebView2 原生打印生成矢量 PDF：文字可选中、可搜索，文件体积通常远小于位图方式；页面大小与页边距仍然生效，清晰度与图片质量不适用。更改在下次导出 PDF 时生效。</p>
+                  <p v-else class="pref-hint inline">清晰度与图片质量越高，PDF 越清晰，文件体积和导出时的内存占用也越大；更改在下次导出 PDF 时生效。</p>
+                </template>
+
+                <template v-else>
+                  <h3>HTML 设置</h3>
+                  <div class="pref-row">
+                    <label class="pref-label">样式</label>
+                    <div class="pref-control">
+                      <label class="pref-check">
+                        <input type="checkbox" v-model="prefs.htmlSelfContained" />
+                        <span>内嵌样式（导出自包含的 HTML，可脱离应用直接查看）</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="pref-row">
+                    <label class="pref-label">正文字号</label>
+                    <div class="pref-control">
+                      <select v-model="prefs.htmlFontSize" :disabled="!prefs.htmlSelfContained">
+                        <option v-for="o in htmlFontSizeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="pref-row">
+                    <label class="pref-label">文档标题</label>
+                    <div class="pref-control">
+                      <label class="pref-check">
+                        <input type="checkbox" v-model="prefs.htmlIncludeTitle" />
+                        <span>在正文顶部插入当前文档标题</span>
+                      </label>
+                    </div>
+                  </div>
+                  <p class="pref-hint inline">关闭「内嵌样式」后只导出正文的 HTML 片段，适合粘贴到已有样式的网页或内容管理系统；更改在下次导出 HTML 时生效。</p>
+                </template>
+              </div>
+            </div>
+          </section>
+
           <!-- 其他占位分类 -->
           <section v-else class="pref-section">
             <h2>{{ sections.find(s => s.key === active)?.label }}</h2>
@@ -604,6 +736,52 @@ function selectAiModel(id) {
   color: var(--text-soft);
   cursor: help;
 }
+
+/* 导出页：左侧导出类型 + 右侧具体设置 */
+.export-layout { display: flex; align-items: flex-start; gap: 20px; }
+.export-types {
+  width: 150px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-soft);
+}
+.export-types-title { margin-bottom: 2px; font-size: 13px; font-weight: 600; color: var(--text); }
+.export-type-btn {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  text-align: center;
+  cursor: pointer;
+}
+.export-type-btn:hover { border-color: var(--accent); color: var(--accent); }
+.export-type-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.export-panel {
+  flex: 1;
+  min-width: 0;
+  min-height: 320px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.export-panel h3 { margin: 0 0 16px; font-size: 14px; font-weight: 600; }
+.export-panel .pref-row { gap: 12px; margin-bottom: 14px; }
+.export-panel .pref-label { width: 96px; }
+.export-panel .pref-control select { min-width: 0; width: 100%; max-width: 320px; }
+.export-panel .pref-control select:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* 智能助手 */
 .ai-group h3 { margin-bottom: 8px; }

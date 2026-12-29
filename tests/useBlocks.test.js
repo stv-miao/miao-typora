@@ -4,7 +4,7 @@ import {
   toEditableText, fromEditableText, parseCodeSource, parseFenceStart,
   suggestCodeLanguages, visibleOffsetToSource, stripMarkdownText,
   parseTable, serializeTable, createTableSource, parseTableText,
-  tableSourceFromData, tableCellFromOffset
+  tableSourceFromData, tableCellFromOffset, renderDocumentHtml
 } from '../src/composables/useBlocks.js'
 
 describe('parseBlocks / serializeBlocks', () => {
@@ -201,5 +201,75 @@ describe('表格', () => {
 describe('stripMarkdownText', () => {
   it('去掉标记符与链接 URL，保留可见文字', () => {
     expect(stripMarkdownText('# 标题\n**粗体** [链接](http://x)')).toBe('标题\n粗体 链接')
+  })
+})
+
+describe('renderDocumentHtml 任务列表', () => {
+  it('把 [ ] / [x] 渲染成复选框而不是字面文本', () => {
+    const html = renderDocumentHtml('- [ ] 待办\n- [x] 完成\n- [X] 大写')
+    expect(html).toContain('class="contains-task-list"')
+    expect((html.match(/class="task-list-item"/g) || []).length).toBe(3)
+    expect(html).toContain('<span class="task-list-checkbox"></span>')
+    expect((html.match(/task-list-checkbox checked/g) || []).length).toBe(2)
+    expect(html).not.toContain('[ ]')
+    expect(html).not.toContain('[x]')
+    expect(html).not.toContain('[X]')
+    expect(html).toContain('待办')
+    expect(html).toContain('完成')
+  })
+
+  it('普通列表与行中字面 [x] 不受影响', () => {
+    const plain = renderDocumentHtml('- 普通项\n- 另一项')
+    expect(plain).not.toContain('contains-task-list')
+    expect(plain).not.toContain('task-list-checkbox')
+    const inline = renderDocumentHtml('- 说明 [x] 只是文字')
+    expect(inline).not.toContain('task-list-checkbox')
+    expect(inline).toContain('[x] 只是文字')
+  })
+
+  it('只处理列表项首段，第二段开头的 [x] 不转换', () => {
+    const html = renderDocumentHtml('- 第一段\n\n  [x] 第二段')
+    expect(html).not.toContain('task-list-checkbox')
+    expect(html).toContain('[x] 第二段')
+  })
+
+  it('支持有序任务列表与嵌套任务列表', () => {
+    const ordered = renderDocumentHtml('1. [x] 第一步\n2. [ ] 第二步')
+    expect(ordered).toContain('class="contains-task-list"')
+    expect(ordered).toContain('task-list-checkbox checked')
+    const nested = renderDocumentHtml('- [ ] 父项\n  - [x] 子项')
+    expect((nested.match(/class="contains-task-list"/g) || []).length).toBe(2)
+    expect((nested.match(/task-list-checkbox/g) || []).length).toBe(2)
+  })
+})
+
+describe('renderDocumentHtml 引用块', () => {
+  it('多行引用逐行渲染为硬换行，不再折叠成一行', () => {
+    const html = renderDocumentHtml('> 第一行\n> 第二行\n> 第三行')
+    expect(html).toContain('<blockquote>')
+    expect(html).toContain('第一行<br>')
+    expect(html).toContain('第二行<br>')
+    expect(html).toContain('第三行')
+  })
+
+  it('空引用行保留为空行占位，不产生多个段落', () => {
+    const html = renderDocumentHtml('> 上\n>\n> 下')
+    expect((html.match(/<p>/g) || []).length).toBe(1)
+    expect(html).toContain('上<br>')
+    expect(html).toContain('\u200B')
+    expect(html).toContain('下')
+  })
+
+  it('围栏代码块里的 > 行不被修改', () => {
+    const html = renderDocumentHtml('```txt\n> a\n> b\n```')
+    expect(html).toContain('&gt; a\n&gt; b')
+    expect(html).not.toContain('&gt; a  ')
+  })
+
+  it('引用块与前后普通内容共存', () => {
+    const html = renderDocumentHtml('前言\n\n> 甲\n> 乙\n\n后记')
+    expect(html).toContain('<p>前言</p>')
+    expect(html).toContain('甲<br>')
+    expect(html).toContain('<p>后记</p>')
   })
 })

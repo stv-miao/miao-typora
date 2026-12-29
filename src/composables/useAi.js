@@ -8,15 +8,16 @@
  * 生成结果只放在面板里预览，用户点击「应用到文档」后才调用 useEditor.applyAiEdit，
  * 从而保证一次 AI 编辑对应一条可撤销的历史快照。
  */
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { invoke, Channel } from '@tauri-apps/api/core'
-import { usePreferences } from './usePreferences.js'
+import { usePreferences, whenKeysReady } from './usePreferences.js'
 
 const SYSTEM_PROMPT = `你是 Markdown 文档编辑助手。用户会用自然语言提出文档编辑要求，并可能上传参考文件供你分析。
 请只输出需要写入文档的 Markdown 正文（按用户指定的范围，可能是替换整篇，也可能是另起一行追加的新内容）：不要解释、不要寒暄、不要包裹在代码块中。
 保持原有 Markdown 语法与排版风格；如果要求无法完成，只输出简短说明。`
 
 let attachmentSeq = 0
+let requestSeq = 0
 
 export function useAi() {
   const { prefs } = usePreferences()
@@ -29,6 +30,8 @@ export function useAi() {
   const target = ref('block')
   const position = ref({ x: 0, y: 0 })
   const attachments = ref([])
+  let activeRequestId = ''
+  let cancelRequested = false
 
   const activeModel = computed(() =>
     prefs.aiModels.find((m) => m.id === prefs.aiActiveModelId) || null
@@ -76,9 +79,15 @@ export function useAi() {
     const text = String(instruction || '').trim()
     if (!text) return false
 
+    // 启动时的密钥迁移/恢复可能尚未结束：等它就绪，避免拿空 apiKey 去请求
+    await whenKeysReady()
+    if (!modelReady.value) return false
+
     loading.value = true
     error.value = ''
     output.value = ''
+    cancelRequested = false
+    activeRequestId = `ai-${Date.now().toString(36)}-${++requestSeq}`
 
     const scopeLabel = target.value === 'document'
       ? '整篇文档'
@@ -122,6 +131,7 @@ export function useAi() {
         if (event.kind === 'delta') output.value += event.text || ''
       })
       const result = await invoke('ai_chat', {
+        requestId: activeRequestId,
         baseUrl: model.baseUrl,
         modelId: model.modelId,
         apiKey: model.apiKey || '',
@@ -134,15 +144,35 @@ export function useAi() {
       if (result && !output.value) output.value = result
       return !!output.value && !error.value
     } catch (e) {
-      error.value = String(e)
-      if (imageAttachments.value.length) {
-        error.value += '（提示：图片附件需要模型支持视觉能力，可移除图片后重试）'
+      if (cancelRequested) {
+        error.value = '已取消生成'
+      } else {
+        error.value = String(e)
+        if (imageAttachments.value.length) {
+          error.value += '（提示：图片附件需要模型支持视觉能力，可移除图片后重试）'
+        }
       }
       return false
     } finally {
       loading.value = false
+      activeRequestId = ''
+      cancelRequested = false
     }
   }
+
+  /** 取消当前生成任务：通知后端中断 SSE 读取，并保留已生成的半截内容。 */
+  async function cancel() {
+    if (!loading.value || !activeRequestId) return
+    cancelRequested = true
+    try {
+      await invoke('ai_cancel', { requestId: activeRequestId })
+    } catch (_) { /* 浏览器预览或请求已结束：忽略 */ }
+  }
+
+  // 面板关闭时若仍在生成，自动取消后台请求，避免继续占用连接与流量
+  watch(panelVisible, (visible) => {
+    if (!visible && loading.value) cancel()
+  })
 
   function clear() {
     prompt.value = ''
@@ -165,6 +195,7 @@ export function useAi() {
     removeAttachment,
     clearAttachments,
     generate,
+    cancel,
     clear
   }
 }

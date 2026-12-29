@@ -6,7 +6,7 @@
  * 生成结果默认以渲染后的 Markdown 呈现，可切回源码查看；应用到文档始终使用原始 Markdown。
  */
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { invoke } from '@tauri-apps/api/core'
 import { renderBlockSource } from '../composables/useBlocks.js'
 
 const props = defineProps({
@@ -20,7 +20,7 @@ const emit = defineEmits(['applied'])
 const {
   panelVisible, prompt, output, error, loading, target, position,
   attachments, activeModel, modelReady, addFiles, removeAttachment,
-  clearAttachments, generate, clear
+  clearAttachments, generate, cancel, clear
 } = props.ai
 
 const PANEL_WIDTH = 640
@@ -91,20 +91,13 @@ onBeforeUnmount(onDragEnd)
 
 async function chooseFiles() {
   if (loading.value) return
-  const picked = await openDialog({
-    multiple: true,
-    filters: [
-      {
-        name: '文档与图片',
-        extensions: [
-          'md', 'markdown', 'txt', 'json', 'csv', 'tsv', 'yaml', 'yml', 'xml', 'html',
-          'css', 'scss', 'js', 'ts', 'tsx', 'vue', 'py', 'java', 'c', 'cpp', 'go',
-          'rs', 'sql', 'sh', 'log', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'
-        ]
-      },
-      { name: '所有文件', extensions: ['*'] }
-    ]
-  })
+  let picked
+  try {
+    // 文件选择对话框由后端弹出并逐个登记授权，前端不直接读取任意路径
+    picked = await invoke('pick_attachment_files')
+  } catch (_) {
+    return
+  }
   if (!picked || !picked.length) return
   attachmentError.value = ''
   const notes = await addFiles(picked)
@@ -238,6 +231,7 @@ async function copyResult() {
         <button class="ai-send-btn" :disabled="loading || !modelReady || !prompt.trim()" @click="submit">
           {{ loading ? '生成中…' : '发送' }}
         </button>
+        <button v-if="loading" class="ai-text-btn" title="停止生成" @click="cancel">停止</button>
         <button class="ai-text-btn" :disabled="loading && !output" @click="clear">清空输入</button>
       </div>
 

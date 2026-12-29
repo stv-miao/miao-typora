@@ -19,6 +19,7 @@
         :headings="headings"
         :active-heading-index="activeHeadingIndex"
         :current-path="currentPath"
+        :doc-key="activeTabId + '|' + currentPath"
         :folder-path="fileRootPath"
         :search-query="searchQuery"
         :outline-collapsible="prefs.outlineCollapsible"
@@ -149,6 +150,8 @@
       @command="onContextCommand"
       @close="contextMenuVisible = false"
       />
+
+    <ExportProgress :progress="exportProgress" />
   </div>
 </template>
 <script setup>
@@ -172,9 +175,11 @@ import InsertTableDialog from './components/InsertTableDialog.vue'
 import AssistantPanel from './components/AssistantPanel.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import TabBar from './components/TabBar.vue'
+import ExportProgress from './components/ExportProgress.vue'
 import { useEditor } from './composables/useEditor.js'
 import { usePreferences } from './composables/usePreferences.js'
 import { useAi } from './composables/useAi.js'
+import { ElMessageBox } from 'element-plus'
 import { detectBlockType } from './composables/useBlocks.js'
 import { useVirtualList } from './composables/useVirtualList.js'
 
@@ -185,7 +190,7 @@ const {
   headings, wordCount, lineCount, cursor, searchQuery,
   focusMode, typewriterMode, findQuery, replaceQuery, findPanelVisible, matchCount,
   currentMatchIndex, findScrollTick, findScrollTarget, helpVisible, helpTab,
-  openFile, openFolder, loadPath, saveFile, exportHtml, exportPdf, newFile, refreshFolder,
+  openFile, openFolder, loadPath, saveFile, exportHtml, exportPdf, exportProgress, newFile, refreshFolder,
   clearDrafts, clearHistory,
   updateBlockSource, updateCaret, activateBlock, deactivateBlock,
   insertBlockAfter, insertBlockWithSource, enterCodeBlock, insertTable, insertTableData, setBlockContent, splitBlock, deleteBlockRanges,
@@ -196,9 +201,29 @@ const {
   setBlockFormat, insertImage, adjustHeading, applyAiEdit, showHelp, notify
 } = useEditor()
 
-const { prefs, resetAll: resetPreferences } = usePreferences()
+const { prefs, resetAll: resetAllPreferences } = usePreferences()
 const ai = useAi()
 const prefsVisible = ref(false)
+
+// 恢复默认设置会清空 AI 模型并删除系统凭据库里保存的 API Key（不可恢复），必须先确认
+async function resetPreferences() {
+  try {
+    await ElMessageBox.confirm(
+      '将重置所有偏好设置，并清除已配置的 AI 模型与系统凭据库中保存的 API Key（不可恢复）。是否继续？',
+      '恢复默认设置',
+      {
+        type: 'warning',
+        confirmButtonText: '恢复默认',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger'
+      }
+    )
+  } catch (_) {
+    return
+  }
+  await resetAllPreferences({ clearSecrets: true })
+  notify('已恢复默认设置', 'success')
+}
 // 插入表格对话框：记录打开前的目标块下标（对话框聚焦会让当前块失焦，activeIndex 会被清空）
 const tableDialogVisible = ref(false)
 let tableInsertIndex = -1
@@ -954,13 +979,28 @@ function onCaret(payload) {
   centerBlock(activeIndex.value)
 }
 
+// 写作区外的输入控件（对话框、侧栏搜索、AI 面板、查找框等）保留原生按键行为。
+// 只放行文档编辑器自身：.block-input / .code-input / .source-input，
+// 以及写作区内列表行、表格单元格的 contenteditable。
+function isDocEditorControl(el) {
+  if (!(el instanceof Element)) return false
+  return el.matches('.block-input, .code-input, .source-input') ||
+    (el.isContentEditable && !!el.closest('.writing-area'))
+}
+
+function isForeignInput(target) {
+  if (!(target instanceof Element)) return false
+  const control = target.closest('input, textarea, select, [contenteditable="true"]')
+  return !!control && !isDocEditorControl(control)
+}
+
 // 查找面板打开时，正文块会重新获得焦点；其自身的 Enter 处理会先插入新块。
 // 因此在捕获阶段拦截：焦点不在面板内时，Enter = 下一个，Shift+Enter = 上一个。
 function onFindKeydownCapture(event) {
   if (!findPanelVisible.value || event.key !== 'Enter' || event.isComposing) return
   if (event.ctrlKey || event.metaKey || event.altKey) return
-  // 面板内的输入各自处理 Enter（查找框下一个、替换框替换），避免重复触发
-  if (event.target instanceof Element && event.target.closest('.find-panel')) return
+  // 焦点在查找/替换、AI 输入框、对话框等非文档输入控件上：由控件自身处理 Enter
+  if (isForeignInput(event.target)) return
   event.preventDefault()
   event.stopPropagation()
   if (event.shiftKey) findPrev()
@@ -970,8 +1010,9 @@ function onFindKeydownCapture(event) {
 // 跨块选区存在时，在捕获阶段接管复制/剪切/删除，避免落到 textarea 的原生处理
 function onDocSelectionKeydownCapture(event) {
   if (!docSelection.value) return
-  // 焦点在查找/替换等面板输入框时，保留其原生快捷键行为
-  if (event.target instanceof Element && event.target.closest('.find-panel, input, .lang-menu')) return
+  // 焦点在菜单或写作区外的输入控件时，保留其原生快捷键行为
+  if (event.target instanceof Element && event.target.closest('.lang-menu, .image-edit-bar')) return
+  if (isForeignInput(event.target)) return
   const mod = event.ctrlKey || event.metaKey
   const key = event.key.toLowerCase()
   if (event.key === 'Escape') {
@@ -1029,16 +1070,8 @@ function onKeydown(event) {
 
   // 焦点落在任何输入控件上都默认交给控件自身处理（对话框、侧栏文件搜索、图片地址、
   // 代码块语言搜索等），否则按 Ctrl+Z / Ctrl+B / Ctrl+1..6 会被全局处理器 preventDefault
-  // 拿去操作背后的文档。只放行文档编辑器自己的输入控件：
-  // .block-input / .code-input / .source-input，以及写作区内列表行、表格单元格的 contenteditable。
-  if (event.target instanceof Element) {
-    const control = event.target.closest('input, textarea, select, [contenteditable="true"]')
-    const isDocEditor = control && (
-      control.matches('.block-input, .code-input, .source-input') ||
-      (control.isContentEditable && control.closest('.writing-area'))
-    )
-    if (control && !isDocEditor) return
-  }
+  // 拿去操作背后的文档。只放行文档编辑器自己的输入控件。
+  if (isForeignInput(event.target)) return
 
   // 源码模式：编辑区是原生 textarea，撤销/重做、加粗、标题、段落、Shift+选择/删除等
   // 都应交给浏览器原生行为，否则会被全局处理器 preventDefault 后拿去操作已过期的 blocks。
@@ -1224,6 +1257,14 @@ async function quitApp() {
   }
 }
 
+// 焦点移到写作区之外时清掉跨块选区：否则残留的 docSelection 会让后续按键被捕获处理
+function onDocFocusIn(event) {
+  if (!docSelection.value) return
+  if (event.target instanceof Element && !event.target.closest('.writing-area')) {
+    clearDocSelection()
+  }
+}
+
 let unlistenClose = null
 async function setupCloseGuard() {
   try {
@@ -1260,6 +1301,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onDocSelectionKeydownCapture, true)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('mouseup', onWritingMouseUp)
+  document.addEventListener('focusin', onDocFocusIn)
   document.addEventListener('contextmenu', onContextMenu)
   window.addEventListener('resize', onViewportResize)
   // 【虚拟列表】初次测量视口高度，决定可见块区间大小
@@ -1278,6 +1320,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onDocSelectionKeydownCapture, true)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('mouseup', onWritingMouseUp)
+  document.removeEventListener('focusin', onDocFocusIn)
   document.removeEventListener('contextmenu', onContextMenu)
   window.removeEventListener('resize', onViewportResize)
   if (headingScanFrame) cancelAnimationFrame(headingScanFrame)
