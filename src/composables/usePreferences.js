@@ -7,6 +7,9 @@
  *  - 采用「默认值 + localStorage 覆盖」的合并策略加载：既兼容旧版本新增的配置项，
  *    也能容忍损坏的本地数据（解析失败时整体回退到默认值）。
  *  - 通过 deep watch 把任意层级的修改自动持久化，调用方无需手动保存。
+ *  - AI 模型的 apiKey 不写入 localStorage（渲染层存储会明文落盘），
+ *    而是通过后端命令存入系统凭据库（Windows 凭据管理器等）；
+ *    内存中的 prefs.aiModels[].apiKey 仍照常读写，调用方无感知。
  */
 import { reactive, watch } from 'vue'
 
@@ -45,6 +48,23 @@ export const DEFAULT_PREFERENCES = {
   spellCheck: false
 }
 
+function hasTauri() {
+  return typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
+}
+
+async function invokeSecret(cmd, args) {
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke(cmd, args)
+}
+
+/** 序列化偏好用于 localStorage：剔除 apiKey，密钥只进系统凭据库。 */
+function serializePrefs(value) {
+  return JSON.stringify({
+    ...value,
+    aiModels: (value.aiModels || []).map(({ apiKey, ...rest }) => rest)
+  })
+}
+
 /**
  * 从 localStorage 读取偏好并与默认值合并。
  * 展开顺序很关键：DEFAULT 在前、存储值在后，确保新增的默认项存在且用户已改过的值优先。
@@ -65,17 +85,103 @@ function load() {
 // 模块级单例：所有组件共享同一份偏好状态
 const prefs = reactive(load())
 
+// 已与凭据库同步过的密钥快照：modelId -> apiKey，用来跳过无变化的写入
+const syncedKeys = new Map()
+let keySyncTimer = null
+
+/** 把当前 prefs.aiModels 中的 apiKey 增量同步到系统凭据库（防抖，避免每个按键都 invoke）。 */
+function scheduleKeySync() {
+  if (!hasTauri()) return
+  if (keySyncTimer) clearTimeout(keySyncTimer)
+  keySyncTimer = setTimeout(() => {
+    keySyncTimer = null
+    void syncKeys()
+  }, 400)
+}
+
+async function syncKeys() {
+  const models = prefs.aiModels || []
+  // 删除已被移除模型的凭据
+  for (const id of [...syncedKeys.keys()]) {
+    if (!models.some((m) => m.id === id)) {
+      syncedKeys.delete(id)
+      try {
+        await invokeSecret('secret_delete', { account: id })
+      } catch (_) { /* 凭据库不可用时忽略 */ }
+    }
+  }
+  for (const model of models) {
+    const key = model.apiKey || ''
+    if (syncedKeys.has(model.id) && syncedKeys.get(model.id) === key) continue
+    try {
+      if (key) await invokeSecret('secret_set', { account: model.id, value: key })
+      else await invokeSecret('secret_delete', { account: model.id })
+      syncedKeys.set(model.id, key)
+    } catch (error) {
+      // 凭据库不可用（或浏览器预览模式）：密钥只保留在当前会话内存，不回退明文存储
+      console.warn('[preferences] 同步 API Key 到系统凭据库失败:', error)
+    }
+  }
+}
+
+/**
+ * 启动时初始化密钥：
+ *  1. 旧版本把 apiKey 明文存在 localStorage，这里迁移到系统凭据库；
+ *  2. 从凭据库恢复当前会话需要的 apiKey；
+ *  3. 重写 localStorage，抹掉历史残留的明文密钥。
+ */
+async function initKeys() {
+  let rewrite = false
+  // 1) 迁移旧版 localStorage 中残留的明文 apiKey
+  for (const model of prefs.aiModels) {
+    if (!model.apiKey) continue
+    const key = model.apiKey
+    rewrite = true
+    try {
+      await invokeSecret('secret_set', { account: model.id, value: key })
+      syncedKeys.set(model.id, key)
+    } catch (error) {
+      // 凭据库不可用：保留内存值，但仍从 localStorage 抹除
+      console.warn('[preferences] 迁移 API Key 到系统凭据库失败:', error)
+    }
+  }
+  // 2) 恢复未在内存中的密钥
+  for (const model of prefs.aiModels) {
+    if (model.apiKey) continue
+    try {
+      const value = await invokeSecret('secret_get', { account: model.id })
+      if (value) {
+        model.apiKey = value
+        syncedKeys.set(model.id, value)
+      }
+    } catch (error) {
+      console.warn('[preferences] 从系统凭据库读取 API Key 失败:', error)
+    }
+  }
+  // 3) 重写 localStorage（不含 apiKey）
+  if (rewrite || prefs.aiModels.length) {
+    try {
+      localStorage.setItem(STORAGE_KEY, serializePrefs(prefs))
+    } catch (_) { /* 忽略存储失败 */ }
+  }
+}
+
 // deep watch：偏好是扁平对象，但未来若嵌套也能覆盖；每次改动即写回磁盘。
 // 用 Object.assign 原地赋值而非重新赋值 prefs，是为了不破坏已持有该对象引用的组件。
 watch(
   prefs,
   (value) => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
+      localStorage.setItem(STORAGE_KEY, serializePrefs(value))
     } catch (_) { /* 忽略存储失败（配额已满 / 隐私模式） */ }
+    scheduleKeySync()
   },
   { deep: true }
 )
+
+if (hasTauri()) {
+  initKeys()
+}
 
 export function usePreferences() {
   // 恢复默认：原地写回默认值对象，触发上面的 watch 自动持久化。

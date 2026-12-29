@@ -593,6 +593,8 @@ export function visibleOffsetToSource(text, visibleOffset) {
           visible++
           i++
         }
+        // 目标偏移落在链接文字内部：直接返回文字中的位置，不能跳到整个链接之后
+        if (visible >= visibleOffset) return i
         i = end
         continue
       }
@@ -679,7 +681,29 @@ export function listMarkerAt(lines, li) {
 }
 
 function splitTableRow(line) {
-  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '')
+    .split(/(?<!\\)\|/)
+    .map((c) => c.trim().replace(/\\\|/g, '|'))
+}
+
+/**
+ * 把表格源码里的字符偏移换算为「单元格坐标 + 格内偏移」，供查找跳转聚焦使用。
+ * 返回 { ri, ci, offset }：ri=-1 表示表头，ci 为列下标（从 0 开始）；
+ * 命中分隔行时归到表头首格，避免把光标放到没有可编辑单元格的虚线行上。
+ */
+export function tableCellFromOffset(source, offset) {
+  const text = String(source || '')
+  const pos = Math.max(0, Math.min(Number(offset) || 0, text.length))
+  const lineStart = text.lastIndexOf('\n', pos - 1) + 1
+  const lineNo = text.slice(0, lineStart).split('\n').length - 1
+  if (lineNo === 1) return { ri: -1, ci: 0, offset: 0 }
+  const lineBefore = text.slice(lineStart, pos)
+  const pipesBefore = (lineBefore.match(/(?<!\\)\|/g) || []).length
+  const lineTrimmed = text.slice(lineStart).trimStart()
+  const ci = Math.max(0, pipesBefore - (lineTrimmed.startsWith('|') ? 1 : 0))
+  const lastPipe = lineBefore.lastIndexOf('|')
+  const cellOffset = lineBefore.slice(lastPipe + 1).replace(/^\s+/, '').length
+  return { ri: lineNo === 0 ? -1 : lineNo - 2, ci, offset: cellOffset }
 }
 
 /**

@@ -129,7 +129,7 @@ async function submit() {
 }
 
 function applyResult() {
-  if (!output.value.trim() || loading.value) return
+  if (!output.value.trim() || loading.value || error.value) return
   if (props.apply(target.value, output.value)) {
     emit('applied')
     clear()
@@ -258,14 +258,15 @@ async function copyResult() {
             <div v-if="!showSource" class="ai-result-render markdown-body" v-html="renderedOutput"></div>
             <pre v-else class="ai-result-source">{{ output }}</pre>
           </template>
-          <p v-else-if="error" class="ai-error">{{ error }}</p>
-          <p v-else class="ai-result-empty">{{ loading ? '正在生成…' : 'AI 输出内容将显示在这里' }}</p>
+          <p v-else-if="!error" class="ai-result-empty">{{ loading ? '正在生成…' : 'AI 输出内容将显示在这里' }}</p>
+          <!-- 错误单独成条常显：流式中途失败时 output 可能已有半截内容，不能被 v-else-if 隐藏 -->
+          <p v-if="error" class="ai-error">{{ error }}</p>
         </div>
       </div>
     </div>
 
     <div class="ai-panel-foot">
-      <button class="ai-apply-btn" :disabled="!output || loading" @click="applyResult">应用到文档</button>
+      <button class="ai-apply-btn" :disabled="!output || loading || !!error" @click="applyResult">应用到文档</button>
     </div>
   </div>
 </template>
@@ -539,6 +540,12 @@ async function copyResult() {
   padding-top: 40px;
 }
 .ai-error { margin: 0; font-size: 12px; color: var(--status-danger, var(--accent)); line-height: 1.6; }
+/* 流式中途出错时半截结果与错误提示同时显示，用分隔线区分 */
+.ai-result-box > .ai-error:not(:first-child) {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
 
 .ai-panel-foot { padding: 10px 12px; border-top: 1px solid var(--border); background: var(--bg-soft); }
 .ai-apply-btn {

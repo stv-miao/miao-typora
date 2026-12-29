@@ -1027,6 +1027,19 @@ function onKeydown(event) {
   // 智能助手面板内的输入框保留原生编辑快捷键（Ctrl+Z / Ctrl+A 等），避免误触发文档撤销
   if (event.target?.closest?.('.ai-panel')) return
 
+  // 焦点落在任何输入控件上都默认交给控件自身处理（对话框、侧栏文件搜索、图片地址、
+  // 代码块语言搜索等），否则按 Ctrl+Z / Ctrl+B / Ctrl+1..6 会被全局处理器 preventDefault
+  // 拿去操作背后的文档。只放行文档编辑器自己的输入控件：
+  // .block-input / .code-input / .source-input，以及写作区内列表行、表格单元格的 contenteditable。
+  if (event.target instanceof Element) {
+    const control = event.target.closest('input, textarea, select, [contenteditable="true"]')
+    const isDocEditor = control && (
+      control.matches('.block-input, .code-input, .source-input') ||
+      (control.isContentEditable && control.closest('.writing-area'))
+    )
+    if (control && !isDocEditor) return
+  }
+
   // 源码模式：编辑区是原生 textarea，撤销/重做、加粗、标题、段落、Shift+选择/删除等
   // 都应交给浏览器原生行为，否则会被全局处理器 preventDefault 后拿去操作已过期的 blocks。
   // 这里只保留文件、视图、缩放类不影响文档内容的快捷键。
@@ -1195,13 +1208,6 @@ function onContextCommand(cmd) {
   handleCommand(cmd)
 }
 
-// 新窗口通过 ?file=<路径> 打开指定文件
-async function loadFileFromUrl() {
-  const params = new URLSearchParams(window.location.search)
-  const file = params.get('file')
-  if (file) await loadPath(file)
-}
-
 // 菜单「退出程序」：先按未保存状态提示（标签页模式下逐个检查未保存的标签），
 // 确认后用 destroy 强制关闭（不触发 closeRequested，避免卡死）
 async function quitApp() {
@@ -1258,10 +1264,10 @@ onMounted(async () => {
   window.addEventListener('resize', onViewportResize)
   // 【虚拟列表】初次测量视口高度，决定可见块区间大小
   if (writingArea.value) viewportHeight.value = writingArea.value.clientHeight || viewportHeight.value
-  await loadFileFromUrl()
+  // 不再支持通过 URL ?file= 传入任意路径直接读盘：文件只能经由打开对话框或文件树
+  // （后端会校验扩展名并放行对应目录的图片 scope）。
   await setupCloseGuard()
-  // 启动聚焦第一行：loadFileFromUrl 可能重建 blocks，等它完成后再激活，
-  // 由 BlockEditor 的 active watch 把光标落到首块，无需手动点一下。
+  // 启动聚焦第一行，由 BlockEditor 的 active watch 把光标落到首块，无需手动点一下。
   if (!sourceMode.value && blocks.value.length) {
     nextTick(() => activateBlock(0, 'start'))
   }

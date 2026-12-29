@@ -20,7 +20,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   parseBlocks, serializeBlocks, detectBlockType, makeBlock, parseFenceStart,
   toEditableText, fromEditableText, parseCodeSource, setImageResolver, createTableSource,
-  tableSourceFromData, visibleOffsetToSource, renderDocumentHtml, stripMarkdownText
+  tableSourceFromData, tableCellFromOffset, visibleOffsetToSource, renderDocumentHtml, stripMarkdownText
 } from './useBlocks.js'
 import { usePreferences } from './usePreferences.js'
 
@@ -92,6 +92,11 @@ export function useEditor() {
   setImageResolver(resolveImageUrl)
   const recentFiles = ref(loadRecent())
   const isDirty = ref(false)
+  // 最近一次与磁盘/标签页同步过的内容快照：用于判断「撤销回保存点后是否仍标脏」，
+  // 以及保存/自动保存期间用户继续输入时的竞态判断。
+  let savedText = content.value
+  let autoSaveTimer = null
+  let autoSaveRetry = null
   const loading = ref(false)
   const theme = ref(localStorage.getItem(THEME_KEY) ?? 'light')
   const sidebarVisible = ref(true)
@@ -133,6 +138,7 @@ export function useEditor() {
       id: 'tab-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       path: path || '',
       content: text,
+      savedText: text,
       dirty,
       history: snap ? [...snap.history] : [text],
       historyIndex: snap ? snap.historyIndex : 0
@@ -150,6 +156,7 @@ export function useEditor() {
     flushHistory()
     tab.content = content.value
     tab.path = currentPath.value
+    tab.savedText = savedText
     tab.dirty = isDirty.value
     tab.history = [...history.value]
     tab.historyIndex = historyIndex.value
@@ -160,7 +167,10 @@ export function useEditor() {
     restoringTab = true
     loading.value = true
     clearHistoryTimer()
+    clearAutoSave()
+    cancelDraft()
     currentPath.value = tab.path
+    savedText = tab.savedText ?? tab.content
     content.value = tab.content
     blocks.value = parseBlocks(tab.content)
     activeIndex.value = -1
@@ -207,19 +217,53 @@ export function useEditor() {
     activeTabId.value = tab.id
   }
 
-  // 关闭标签页模式：只保留当前标签页，后续打开文件回到「当前窗口直接加载」
-  function disableTabMode() {
+  // 关闭标签页模式：只保留当前标签页，后续打开文件回到「当前窗口直接加载」。
+  // 其余标签若有未保存修改，先弹确认，避免静默丢弃用户内容；
+  // 返回 false 表示用户取消，调用方需把偏好开关恢复为 true。
+  async function disableTabMode() {
     saveActiveTabState()
+    const dirtyOthers = tabs.value.filter((t) => t.id !== activeTabId.value && t.dirty)
+    if (dirtyOthers.length) {
+      try {
+        await ElMessageBox.confirm(
+          `还有 ${dirtyOthers.length} 个标签页有未保存的修改，关闭标签页模式会丢弃这些内容，是否继续？`,
+          '关闭标签页模式',
+          {
+            type: 'warning',
+            confirmButtonText: '仍要关闭',
+            cancelButtonText: '取消',
+            customClass: 'unsaved-dialog'
+          }
+        )
+      } catch (_) {
+        return false
+      }
+    }
     const cur = activeTab()
     if (cur) {
       tabs.value = [cur]
       activeTabId.value = cur.id
     }
+    return true
   }
 
-  watch(() => prefs.tabMode, (on) => {
-    if (on) enableTabMode()
-    else disableTabMode()
+  // 取消关闭时把 prefs.tabMode 设回 true 会再次触发 watch，
+  // 用这个标记跳过那一次回调，避免走 enableTabMode 把保留的标签页重置掉。
+  let revertingTabMode = false
+  watch(() => prefs.tabMode, async (on) => {
+    if (revertingTabMode) {
+      revertingTabMode = false
+      return
+    }
+    if (on) {
+      enableTabMode()
+    } else {
+      const disabled = await disableTabMode()
+      if (!disabled) {
+        revertingTabMode = true
+        prefs.tabMode = true
+      }
+    }
   })
 
   // 启动时已开启标签页模式：用初始文档创建首个标签页
@@ -337,12 +381,13 @@ export function useEditor() {
   }
 
   // 把一版内容压入历史栈：先丢弃当前指针之后的 redo 分支，再追加新快照。
-  // 每个快照是整篇 content 字符串（约等于文档体积），栈深上限按文档大小动态收敛：
-  // 上限 = clamp(4MB / 文档体积, 20, 100)，大文档只保留更少快照，
-  // 避免「100 × 文档体积」的常驻 JS 堆（1MB 文档时从 100MB 降到约 20MB）。
+  // 每个快照是整篇 content 字符串（UTF-16 下约 2 字节/字符），因此按「总字节预算」
+  // 决定栈深：全部快照合计不超过约 24MB，再夹在 [5, 100] 份之间。
+  // 此前按「保底 20 份」会让 5MB 文档常驻 200MB 以上快照内存。
+  const HISTORY_BUDGET_BYTES = 24 * 1024 * 1024
   function historyLimit() {
-    const size = content.value.length * 2 // JS 字符串按 UTF-16 计，约 2 字节/字符
-    return Math.min(100, Math.max(20, Math.floor((4 * 1024 * 1024) / Math.max(size, 1))))
+    const size = Math.max(content.value.length * 2, 1)
+    return Math.min(100, Math.max(5, Math.floor(HISTORY_BUDGET_BYTES / size)))
   }
   function commitSnapshot(text) {
     if (history.value[historyIndex.value] === text) return
@@ -398,8 +443,8 @@ export function useEditor() {
     content.value = text
     blocks.value = parseBlocks(text)
     activeIndex.value = -1
-    localStorage.setItem(DRAFT_KEY, text)
-    isDirty.value = true
+    scheduleDraft(text)
+    isDirty.value = text !== savedText
     nextTick(() => {
       loading.value = false
     })
@@ -426,10 +471,47 @@ export function useEditor() {
     activeIndex.value = -1
   }
 
+  // 草稿写入 localStorage：300ms 防抖，且必须 try/catch —— 文档超过配额（~5MB）时
+  // 每次按键同步写整篇不仅掉帧，还会在 watcher 里抛 QuotaExceededError。
+  let draftTimer = null
+  function persistDraft(text) {
+    try {
+      localStorage.setItem(DRAFT_KEY, text)
+    } catch (_) {
+      // 配额已满或隐私模式：放弃本次草稿写入，不影响正常编辑与保存
+    }
+  }
+  function scheduleDraft(text) {
+    if (draftTimer) clearTimeout(draftTimer)
+    draftTimer = setTimeout(() => {
+      draftTimer = null
+      persistDraft(text)
+    }, 300)
+  }
+  // 丢弃尚未落地的草稿定时器：切换文档/标签时必须调用，
+  // 否则旧文档排队的回调会把上一个文档的内容写进 DRAFT_KEY，下次启动恢复出错内容。
+  function cancelDraft() {
+    if (draftTimer) {
+      clearTimeout(draftTimer)
+      draftTimer = null
+    }
+  }
+  function flushDraft() {
+    if (!draftTimer) return
+    clearTimeout(draftTimer)
+    draftTimer = null
+    persistDraft(content.value)
+  }
+  // 关闭/刷新页面前把防抖中的草稿立即落地
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', flushDraft)
+  }
+
   watch(content, () => {
     if (loading.value) return
-    isDirty.value = true
-    localStorage.setItem(DRAFT_KEY, content.value)
+    // 与最近保存点比较而不恒为 true：撤销回保存时的内容后不必再提示「未保存」
+    isDirty.value = content.value !== savedText
+    scheduleDraft(content.value)
   })
 
   watch(
@@ -481,6 +563,8 @@ export function useEditor() {
       return
     }
     const previousPath = currentPath.value
+    // 读盘期间先停掉旧文档排队的草稿写入，避免它把旧内容写进 DRAFT_KEY
+    cancelDraft()
     try {
       const text = await invoke('read_file', { path })
       saveActiveTabState()
@@ -490,6 +574,7 @@ export function useEditor() {
         tab = cur
         tab.path = path
         tab.content = text
+        tab.savedText = text
         tab.dirty = false
         tab.history = [text]
         tab.historyIndex = 0
@@ -503,6 +588,8 @@ export function useEditor() {
       rememberRecentFile(path)
     } catch (error) {
       notify(String(error), 'error')
+      // 读取失败时文档未切换，补写一次草稿避免刚才取消的写入丢失
+      scheduleDraft(content.value)
     }
   }
 
@@ -513,9 +600,12 @@ export function useEditor() {
       return
     }
     const previousPath = currentPath.value
+    cancelDraft()
     try {
       const text = await invoke('read_file', { path })
+      clearAutoSave()
       loading.value = true
+      savedText = text
       content.value = text
       currentPath.value = path
       setBlocksFromContent()
@@ -529,6 +619,7 @@ export function useEditor() {
     } catch (error) {
       notify(String(error), 'error')
       loading.value = false
+      scheduleDraft(content.value)
     }
   }
 
@@ -626,11 +717,27 @@ export function useEditor() {
           filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }]
         })
         if (!picked) return false
+        // 标签页模式下保存到另一个已打开标签页的路径会造成两个标签互相覆盖，直接拒绝
+        if (prefs.tabMode) {
+          const key = normalizeTabPath(picked)
+          const clash = tabs.value.find(
+            (t) => t.id !== activeTabId.value && t.path && normalizeTabPath(t.path) === key
+          )
+          if (clash) {
+            notify('该文件已在另一个标签页中打开，请先关闭那个标签页再另存', 'warning')
+            return false
+          }
+        }
         path = picked
       }
-      await invoke('write_file', { path, content: content.value })
+      clearAutoSave()
+      // 写入期间用户可能继续输入：先取快照，写完后只把「快照」记为已保存，
+      // 若当前内容已变化则保持未保存状态，避免竞态下把新输入误判为已落盘。
+      const snapshot = content.value
+      await invoke('write_file', { path, content: snapshot })
       currentPath.value = path
-      isDirty.value = false
+      savedText = snapshot
+      if (content.value === snapshot) isDirty.value = false
       notify('保存成功', 'success')
       await refreshFolder()
       return true
@@ -882,6 +989,9 @@ ${renderDocumentHtml(content.value)}
   // 清除未保存的草稿
   function clearDrafts() {
     localStorage.removeItem(DRAFT_KEY)
+    clearAutoSave()
+    cancelDraft()
+    savedText = WELCOME_MD
     content.value = WELCOME_MD
     setBlocksFromContent()
     resetHistory(WELCOME_MD)
@@ -904,19 +1014,46 @@ ${renderDocumentHtml(content.value)}
     notify('已清除历史文件记录', 'success')
   }
 
-  // 自动保存：内容变脏后延时写入当前文件（仅有明确路径时，避免弹出保存对话框）
-  let autoSaveTimer = null
-  watch([isDirty, () => prefs.autoSave], ([dirty, enabled]) => {
-    if (!dirty || !enabled || !currentPath.value) return
-    clearTimeout(autoSaveTimer)
-    autoSaveTimer = setTimeout(() => {
-      if (isDirty.value && currentPath.value && prefs.autoSave) {
-        invoke('write_file', { path: currentPath.value, content: content.value })
-          .then(() => { isDirty.value = false })
-          .catch(() => { /* 静默失败，避免打断写作 */ })
+  // 自动保存：内容变化后延时写入当前文件（仅有明确路径时，避免弹出保存对话框）。
+  // 调度挂在 content 变化上，而不是只依赖 isDirty 的 false→true 跳变：
+  // 上次写入失败后 isDirty 一直是 true，若只看跳变，后续输入再也不会触发保存。
+  function clearAutoSave() {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer)
+      autoSaveTimer = null
+    }
+    if (autoSaveRetry) {
+      clearTimeout(autoSaveRetry)
+      autoSaveRetry = null
+    }
+  }
+  function scheduleAutoSave() {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer)
+      autoSaveTimer = null
+    }
+    if (!prefs.autoSave || !isDirty.value || !currentPath.value) return
+    const path = currentPath.value
+    autoSaveTimer = setTimeout(async () => {
+      autoSaveTimer = null
+      if (!prefs.autoSave || !isDirty.value || currentPath.value !== path) return
+      const snapshot = content.value
+      try {
+        await invoke('write_file', { path, content: snapshot })
+        savedText = snapshot
+        if (content.value === snapshot) isDirty.value = false
+        else scheduleAutoSave()
+      } catch (_) {
+        // 静默失败，避免打断写作；5 秒后重试（目标文件可能被其他程序短暂占用）
+        if (autoSaveRetry) clearTimeout(autoSaveRetry)
+        autoSaveRetry = setTimeout(() => {
+          autoSaveRetry = null
+          scheduleAutoSave()
+        }, 5000)
       }
     }, 1500)
-  })
+  }
+  watch([content, isDirty, currentPath, () => prefs.autoSave], scheduleAutoSave)
 
   // 新建：用带一级标题的模板初始化，重置路径/脏标记/历史栈，并激活首块准备输入。
   // 注意不清空 content 对应的草稿 watch —— watch 会在下一次输入时自动写入新草稿。
@@ -933,6 +1070,9 @@ ${renderDocumentHtml(content.value)}
       notify('已新建文档')
       return
     }
+    savedText = text
+    clearAutoSave()
+    cancelDraft()
     content.value = text
     setBlocksFromContent()
     resetHistory(text)
@@ -1087,6 +1227,8 @@ ${renderDocumentHtml(content.value)}
   function deleteBlockRanges(items) {
     if (!items?.length) return
     const sorted = [...items].sort((a, b) => b.index - a.index)
+    // 删除后光标落在选区起点（第一块）而不是最后一块，与 Typora 一致
+    const firstIndex = Math.min(...items.map((item) => item.index))
     for (const item of sorted) {
       const block = blocks.value[item.index]
       if (!block) continue
@@ -1110,7 +1252,7 @@ ${renderDocumentHtml(content.value)}
       blocks.value.push(makeBlock('paragraph', ''))
     }
     syncContent()
-    const focusIndex = Math.max(0, Math.min(sorted[sorted.length - 1].index, blocks.value.length - 1))
+    const focusIndex = Math.max(0, Math.min(firstIndex, blocks.value.length - 1))
     activateBlock(focusIndex, 'start')
   }
 
@@ -1161,8 +1303,14 @@ ${renderDocumentHtml(content.value)}
   // 把一处匹配转换成编辑器可识别的光标对象：textarea 用选区范围高亮命中文字，
   // 列表用行号 + 行内偏移定位到对应的 contenteditable 行。
   function caretFromMatch(match) {
-    const text = findTextFor(blocks.value[match.index])
+    const block = blocks.value[match.index]
+    const text = findTextFor(block)
     const before = text.slice(0, match.start)
+    if (block.type === 'table') {
+      // 表格：把源码偏移换算成「第几行第几列第几个字符」，让查找跳转后单元格真正获得焦点
+      const cell = tableCellFromOffset(block.source, match.start)
+      return { table: true, ri: cell.ri, ci: cell.ci, offset: cell.offset }
+    }
     return {
       selectionStart: match.start,
       selectionEnd: match.end,

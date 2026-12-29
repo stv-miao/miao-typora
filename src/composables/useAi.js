@@ -118,8 +118,8 @@ export function useAi() {
     try {
       const onEvent = new Channel((event) => {
         if (!event) return
+        // 后端只推送 delta / done；错误统一走 invoke 的 reject（catch 分支）
         if (event.kind === 'delta') output.value += event.text || ''
-        else if (event.kind === 'error') error.value = event.text || '模型返回错误'
       })
       const result = await invoke('ai_chat', {
         baseUrl: model.baseUrl,

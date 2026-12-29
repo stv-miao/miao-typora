@@ -6,23 +6,29 @@
 //!
 //! 错误约定：所有命令返回 Result<T, String>，Err 里放可直接展示给用户的中文信息，
 //! 前端收到后由 notify() 弹出提示。
+//!
+//! 线程模型：所有涉及磁盘/网络/凭据库的命令都声明为 async，由 Tauri 放到异步
+//! 线程池执行，避免阻塞窗口主线程（同步 command 会在主线程运行，读大文件或扫描
+//! 目录树时整个窗口会卡住）。
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::ipc::Channel;
+use tauri::Manager;
 
 /// 文件树里的一条记录。
-/// serialize 时用 camelCase，因为前端 JS 按 relativePath / isDir 读取。
+/// serialize 时用 camelCase，因为前端 JS 按 relativePath 读取。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
     pub relative_path: String,
-    pub is_dir: bool,
 }
 
 /// 递归列出 Markdown 文件时需要跳过的目录（依赖/构建产物/编辑器元数据）。
@@ -30,49 +36,120 @@ const IGNORED_DIRS: [&str; 8] = [
     ".git", "node_modules", "target", "dist", ".vscode", ".idea", ".cache", "vendor",
 ];
 
+/// 把文档所在目录动态加入 asset 协议允许范围，让相对/绝对路径图片能被 webview 加载。
+/// 静态 scope 只覆盖用户主目录、文档等常见位置；其他盘符的文档在打开/保存时放行。
+fn allow_asset_dir(app: &tauri::AppHandle, target: &Path) {
+    let dir = if target.is_dir() {
+        target
+    } else {
+        target.parent().unwrap_or(target)
+    };
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let _ = app.asset_protocol_scope().allow_directory(dir, true);
+}
+
+/// 原子写文件：先写同目录临时文件并刷盘，再 rename 覆盖目标。
+/// 若直接 `fs::write` 覆盖原文件，写到一半崩溃/断电会把用户原稿截断。
+fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| "无效的文件路径".to_string())?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{}.{}.{}.tmp", name, std::process::id(), nanos));
+    let result = (|| -> Result<(), String> {
+        let mut file = File::create(&tmp).map_err(|e| format!("创建临时文件失败: {}", e))?;
+        file.write_all(bytes).map_err(|e| format!("写入文件失败: {}", e))?;
+        file.sync_all().map_err(|e| format!("写入文件失败: {}", e))?;
+        drop(file);
+        fs::rename(&tmp, target).map_err(|e| format!("保存文件失败: {}", e))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// 读取文本文件（Markdown 正文）。空路径直接拒绝，避免误读目录。
+/// 只放行 Markdown / 纯文本扩展名：渲染层即使被注入，也读不到系统/配置文件。
 #[tauri::command]
-fn read_file(path: &str) -> Result<String, String> {
+async fn read_file(app: tauri::AppHandle, path: String) -> Result<String, String> {
     if path.trim().is_empty() {
         return Err("文件路径不能为空".into());
     }
-    fs::read_to_string(path).map_err(|e| format!("读取文件失败: {}", e))
+    let target = Path::new(&path);
+    let is_text = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+        .unwrap_or(false);
+    if !is_text {
+        return Err("只能读取 Markdown / 纯文本文件".into());
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("读取文件失败: {}", e))?;
+    let mut text = String::from_utf8(bytes)
+        .map_err(|_| "文件不是有效的 UTF-8 编码，请先转换编码后再打开".to_string())?;
+    // 去掉 UTF-8 BOM：否则首行 `# 标题` 会带上 \u{FEFF}，前端正则识别不到标题
+    if let Some(stripped) = text.strip_prefix('\u{feff}') {
+        text = stripped.to_string();
+    }
+    allow_asset_dir(&app, target);
+    Ok(text)
 }
 
 /// 写入文本文件。若父目录不存在会先递归创建，方便保存到尚不存在的图片/输出目录。
+/// 采用「临时文件 + rename」原子写入，避免写坏原稿。
 #[tauri::command]
-fn write_file(path: &str, content: &str) -> Result<(), String> {
+async fn write_file(app: tauri::AppHandle, path: String, content: String) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("文件路径不能为空".into());
     }
-    let target = Path::new(path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
-    }
-    fs::write(target, content).map_err(|e| format!("保存文件失败: {}", e))
+    let target = Path::new(&path);
+    write_atomic(target, content.as_bytes())?;
+    allow_asset_dir(&app, target);
+    Ok(())
 }
 
 /// 写入二进制文件（用于导出 PDF 等非文本内容）。
 #[tauri::command]
-fn write_binary_file(path: &str, data: Vec<u8>) -> Result<(), String> {
+async fn write_binary_file(
+    app: tauri::AppHandle,
+    path: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("文件路径不能为空".into());
     }
-    let target = Path::new(path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
-    }
-    fs::write(target, data).map_err(|e| format!("保存文件失败: {}", e))
+    let target = Path::new(&path);
+    write_atomic(target, &data)?;
+    allow_asset_dir(&app, target);
+    Ok(())
 }
 
 /// 列出目录里的 Markdown 文件（.md / .markdown，大小写不敏感）。
 /// recursive=None 时默认递归；结果按相对路径小写排序，前端直接按顺序渲染文件树。
 #[tauri::command]
-fn list_markdown_files(dir: &str, recursive: Option<bool>) -> Result<Vec<FileEntry>, String> {
-    let root = PathBuf::from(dir);
+async fn list_markdown_files(
+    app: tauri::AppHandle,
+    dir: String,
+    recursive: Option<bool>,
+) -> Result<Vec<FileEntry>, String> {
+    let root = PathBuf::from(&dir);
     if !root.is_dir() {
         return Err(format!("目录不存在或不是文件夹: {}", dir));
     }
+    allow_asset_dir(&app, &root);
 
     let mut entries = Vec::new();
     collect_files(&root, &root, recursive.unwrap_or(true), 0, &mut entries);
@@ -125,7 +202,6 @@ fn collect_files(
             name,
             path: path.to_string_lossy().into_owned(),
             relative_path,
-            is_dir: false,
         });
     }
 }
@@ -133,21 +209,36 @@ fn collect_files(
 /// 把图片源文件复制到目标路径，返回实际写入的文件名（用于生成 Markdown 链接）。
 /// 目标路径可以是绝对路径或相对于当前文档目录的相对路径（前端负责解析为绝对路径）。
 #[tauri::command]
-fn copy_image_file(source: &str, target_dir: &str, filename: &str) -> Result<String, String> {
+async fn copy_image_file(
+    app: tauri::AppHandle,
+    source: String,
+    target_dir: String,
+    filename: String,
+) -> Result<String, String> {
     if source.trim().is_empty() || target_dir.trim().is_empty() || filename.trim().is_empty() {
         return Err("图片参数不能为空".into());
     }
-    let src = Path::new(source);
+    let src = Path::new(&source);
     if !src.is_file() {
         return Err(format!("图片文件不存在: {}", source));
     }
-    let dir = PathBuf::from(target_dir);
+    let dir = PathBuf::from(&target_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("创建图片目录失败: {}", e))?;
+
+    // 只取纯文件名，拒绝 filename 里夹带 ../ 或路径分隔符越出目标目录
+    let safe_name = Path::new(&filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| "无效的图片文件名".to_string())?;
 
     // 避免覆盖同名文件：追加 -1, -2 ... 后缀
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let stem = Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-    let mut final_name = filename.to_string();
+    let stem = Path::new(safe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let mut final_name = safe_name.to_string();
     let mut counter = 1;
     while dir.join(&final_name).exists() {
         final_name = if ext.is_empty() {
@@ -160,6 +251,7 @@ fn copy_image_file(source: &str, target_dir: &str, filename: &str) -> Result<Str
 
     let target = dir.join(&final_name);
     fs::copy(src, &target).map_err(|e| format!("复制图片失败: {}", e))?;
+    allow_asset_dir(&app, &dir);
     Ok(final_name)
 }
 
@@ -199,7 +291,7 @@ fn image_mime(ext: &str) -> Option<&'static str> {
 /// 读取用户在智能助手面板里选择的文件，转换为可注入对话的文本或图片。
 /// 由用户通过系统文件对话框主动选择，路径属于显式授权，但仍限制体积避免 OOM。
 #[tauri::command]
-fn read_ai_attachments(paths: Vec<String>) -> Result<Vec<AiAttachment>, String> {
+async fn read_ai_attachments(paths: Vec<String>) -> Result<Vec<AiAttachment>, String> {
     let mut out = Vec::new();
     let mut text_total: u64 = 0;
     let mut image_count: usize = 0;
@@ -300,14 +392,13 @@ fn read_ai_attachments(paths: Vec<String>) -> Result<Vec<AiAttachment>, String> 
             continue;
         }
         let truncated = size > max_bytes;
-        let read_len = size.min(max_bytes) as usize;
-        let bytes = match fs::read(&path).and_then(|b| {
-            if b.len() > read_len {
-                // 按字节截断可能落在多字节字符中间，用 from_utf8_lossy 兜底
-                Ok(b[..read_len].to_vec())
-            } else {
-                Ok(b)
-            }
+        let read_len = size.min(max_bytes);
+        // 只读取需要的前 read_len 字节：不能先 fs::read 整个文件再截断，
+        // 否则选到几 GB 的日志会先被完整读进内存导致 OOM。
+        let bytes = match File::open(&path).and_then(|file| {
+            let mut buf = Vec::with_capacity(read_len as usize);
+            file.take(read_len).read_to_end(&mut buf)?;
+            Ok(buf)
         }) {
             Ok(b) => b,
             Err(e) => {
@@ -323,8 +414,16 @@ fn read_ai_attachments(paths: Vec<String>) -> Result<Vec<AiAttachment>, String> 
                 continue;
             }
         };
-        match String::from_utf8(bytes) {
-            Ok(text) => {
+        let decoded = match std::str::from_utf8(&bytes) {
+            Ok(text) => Some(text.to_string()),
+            // 截断点落在多字节字符中间时，丢掉尾部不完整字节即得合法 UTF-8
+            Err(e) if truncated && e.error_len().is_none() && e.valid_up_to() > 0 => {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).ok().map(|s| s.to_string())
+            }
+            Err(_) => None,
+        };
+        match decoded {
+            Some(text) => {
                 let text = text.trim_start_matches('\u{feff}');
                 text_total += text.len() as u64;
                 let note = if truncated {
@@ -342,7 +441,7 @@ fn read_ai_attachments(paths: Vec<String>) -> Result<Vec<AiAttachment>, String> 
                     note,
                 });
             }
-            Err(_) => out.push(AiAttachment {
+            None => out.push(AiAttachment {
                 name,
                 kind: "skipped".into(),
                 text: None,
@@ -364,7 +463,7 @@ pub struct ChatMessage {
     pub content: serde_json::Value,
 }
 
-/// 流式回传给前端的事件：delta（增量文本）/ done / error。
+/// 流式回传给前端的事件：delta（增量文本）/ done。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiStreamEvent {
@@ -380,6 +479,54 @@ fn chat_completions_url(base_url: &str) -> String {
     } else {
         format!("{}/chat/completions", trimmed)
     }
+}
+
+/// 共享的 HTTP 客户端：复用连接池，避免每次对话都重新建 TLS 连接。
+/// 只设连接超时而不设总超时 —— 流式回答可能持续数分钟，总超时会硬切断长回答。
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 解析一行 SSE 数据（`data: {...}`），把增量文本追加到 full 并通过 channel 推送。
+/// 非 data 行（注释、event、空行）直接忽略。
+fn handle_sse_line(
+    line: &str,
+    full: &mut String,
+    on_event: &Channel<AiStreamEvent>,
+) -> Result<(), String> {
+    let line = line.trim_end_matches('\r');
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Ok(());
+    };
+    if let Some(err) = value.get("error") {
+        return Err(format!("模型返回错误: {}", err));
+    }
+    if let Some(delta) = value
+        .pointer("/choices/0/delta/content")
+        .and_then(|v| v.as_str())
+    {
+        if !delta.is_empty() {
+            full.push_str(delta);
+            let _ = on_event.send(AiStreamEvent {
+                kind: "delta".into(),
+                text: delta.into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 调用 OpenAI 兼容的聊天补全接口（支持 SSE 流式输出，兼容本地 Ollama）。
@@ -400,10 +547,7 @@ async fn ai_chat(
         return Err("请先填写模型 ID".into());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("创建请求客户端失败: {}", e))?;
+    let client = http_client();
 
     let mut request = client.post(&endpoint).json(&serde_json::json!({
         "model": model_id.trim(),
@@ -425,61 +569,70 @@ async fn ai_chat(
         return Err(format!("模型返回错误 {}: {}", status, snippet));
     }
 
-    let mut buffer = String::new();
+    // 字节缓冲：SSE 分块可能把一个多字节 UTF-8 字符切成两半，
+    // 必须先按 '\n' 切出完整行再解码，不能对原始 chunk 直接 from_utf8_lossy。
+    let mut buffer: Vec<u8> = Vec::new();
+    // 原始响应副本仅用于非流式 JSON 兜底；一旦收到增量文本就清空不再保留。
+    let mut raw: Vec<u8> = Vec::new();
     let mut full = String::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| format!("读取模型响应失败: {}", e))?
     {
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim_end_matches('\r').to_string();
-            buffer.drain(..pos + 1);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
+        if full.is_empty() {
+            raw.extend_from_slice(&chunk);
+        }
+        buffer.extend_from_slice(&chunk);
+        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+            handle_sse_line(&line, &mut full, &on_event)?;
+        }
+    }
+    // 最后一行可能没有换行符
+    if !buffer.is_empty() {
+        let line = String::from_utf8_lossy(&buffer);
+        handle_sse_line(&line, &mut full, &on_event)?;
+    }
+
+    // 部分模型/本地服务不支持 SSE，会直接返回一整段 JSON，这里兜底解析。
+    // 注意非 data 行（整段 JSON 带换行、pretty-printed）也必须保留下来整体解析。
+    if full.is_empty() && !raw.is_empty() {
+        let text = String::from_utf8_lossy(&raw);
+        let trimmed = text.trim();
+        let whole = trimmed.to_string();
+        let data_lines: Vec<String> = trimmed
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("data:"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "[DONE]")
+            .collect();
+        for candidate in std::iter::once(whole).chain(data_lines) {
+            if candidate.is_empty() || candidate == "[DONE]" {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&candidate) else {
                 continue;
             };
-            if let Some(err) = value.get("error") {
-                return Err(format!("模型返回错误: {}", err));
-            }
-            if let Some(delta) = value
-                .pointer("/choices/0/delta/content")
+            if let Some(content) = value
+                .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
             {
-                if !delta.is_empty() {
-                    full.push_str(delta);
+                if !content.is_empty() {
+                    full = content.to_string();
                     let _ = on_event.send(AiStreamEvent {
                         kind: "delta".into(),
-                        text: delta.into(),
+                        text: full.clone(),
                     });
+                    break;
                 }
             }
         }
     }
 
-    // 部分模型/本地服务不支持 SSE，会直接返回一段完整 JSON，这里兜底解析。
     if full.is_empty() {
-        let rest = buffer.trim();
-        let json_text = rest.strip_prefix("data:").unwrap_or(rest).trim();
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) {
-            if let Some(content) = value
-                .pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-            {
-                full = content.to_string();
-                let _ = on_event.send(AiStreamEvent {
-                    kind: "delta".into(),
-                    text: full.clone(),
-                });
-            }
-        }
+        return Err("模型未返回内容".into());
     }
 
     let _ = on_event.send(AiStreamEvent {
@@ -487,6 +640,49 @@ async fn ai_chat(
         text: String::new(),
     });
     Ok(full)
+}
+
+/// 系统凭据库（Windows Credential Manager 等）访问：API Key 不再明文落 localStorage。
+/// service 固定为应用标识，account 由前端传入模型 id。
+const KEYRING_SERVICE: &str = "miao-typora";
+
+fn secret_entry(account: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
+        .map_err(|e| format!("访问系统凭据库失败: {}", e))
+}
+
+#[tauri::command]
+async fn secret_set(account: String, value: String) -> Result<(), String> {
+    if account.trim().is_empty() {
+        return Err("凭据名不能为空".into());
+    }
+    secret_entry(&account)?
+        .set_password(&value)
+        .map_err(|e| format!("写入系统凭据库失败: {}", e))
+}
+
+#[tauri::command]
+async fn secret_get(account: String) -> Result<Option<String>, String> {
+    if account.trim().is_empty() {
+        return Err("凭据名不能为空".into());
+    }
+    match secret_entry(&account)?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("读取系统凭据库失败: {}", e)),
+    }
+}
+
+#[tauri::command]
+async fn secret_delete(account: String) -> Result<(), String> {
+    if account.trim().is_empty() {
+        return Err("凭据名不能为空".into());
+    }
+    match secret_entry(&account)?.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("删除系统凭据失败: {}", e)),
+    }
 }
 
 /// Tauri 应用入口：注册插件与全部 command，生成上下文并运行事件循环。
@@ -503,7 +699,10 @@ pub fn run() {
             list_markdown_files,
             copy_image_file,
             read_ai_attachments,
-            ai_chat
+            ai_chat,
+            secret_set,
+            secret_get,
+            secret_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

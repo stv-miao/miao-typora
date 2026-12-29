@@ -14,6 +14,7 @@
  *   - src/components/HelpDialog.vue  关于页显示版本
  *   - run-build.bat               安装包 / 便携包文件名
  *   - doc/快捷键说明文档.md        文档中的版本描述
+ *   - README.md                   文档头部的「当前版本」描述
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -64,6 +65,9 @@ apply('run-build.bat', /miaoTypora_\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/g, `miao
 
 // 6. 文档描述
 apply('doc/快捷键说明文档.md', /(本项目\s*)\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?(\s*版本)/, `$1${version}$2`);
+
+// 7. README 头部「当前版本：**x.y.z**」
+apply('README.md', /(当前版本：\*\*)[^*]+(\*\*)/, `$1${version}$2`);
 
 const uniq = (a) => [...new Set(a)];
 console.log(`[sync-version] 当前版本: ${version}`);

@@ -1390,11 +1390,14 @@ watch(
   }
 )
 
-// 「下一个」可能命中当前已激活块里的另一处：active 没变，但选区要跟着更新
+// 「下一个」可能命中当前已激活块里的另一处：active 没变，但选区要跟着更新。
+// 表格块的查找命中的是 { table:true, ri, ci, offset }，没有 selectionStart，
+// 只判断 selectionStart 会让已激活的表格停留在旧单元格。
 watch(
   () => props.caret,
   (caret) => {
-    if (props.active && caret && typeof caret === 'object' && caret.selectionStart != null) focus(caret)
+    if (props.active && caret && typeof caret === 'object' &&
+      (caret.selectionStart != null || caret.table)) focus(caret)
   }
 )
 
