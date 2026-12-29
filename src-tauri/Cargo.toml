@@ -1,6 +1,6 @@
 [package]
 name = "miaoTypora"
-version = "2.2.0"
+version = "2.4.0"
 description = "miaoTypora - 本地 Markdown 编辑器"
 authors = ["miao"]
 edition = "2024"
