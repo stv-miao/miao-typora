@@ -94,6 +94,10 @@ const emptyListBackspaces = ref(0)
 
 const langMenuOpen = ref(false)
 const langSearch = ref('')
+// 语言菜单默认在按钮上方展开；代码块靠近文档/视口顶部时上方空间不足会被裁掉，
+// 此时翻转到按钮下方展开，并按可用高度收缩列表
+const langMenuBelow = ref(false)
+const langListMaxHeight = ref(220)
 // 代码块复制反馈
 const codeCopied = ref(false)
 let copyResetTimer = null
@@ -159,8 +163,21 @@ function applyLangSuggestion(lang) {
 }
 
 function toggleLangMenu() {
-  langMenuOpen.value = !langMenuOpen.value
-  if (langMenuOpen.value) langSearch.value = ''
+  const willOpen = !langMenuOpen.value
+  langMenuOpen.value = willOpen
+  if (!willOpen) return
+  langSearch.value = ''
+  const btn = codeLangRef.value?.querySelector('.code-lang-btn')
+  if (!btn) return
+  const rect = btn.getBoundingClientRect()
+  const spaceAbove = rect.top
+  const spaceBelow = window.innerHeight - rect.bottom
+  const MENU_HEIGHT = 264
+  const below = spaceAbove < MENU_HEIGHT + 8 && spaceBelow > spaceAbove
+  langMenuBelow.value = below
+  // 列表可用高度 = 所在方向的空间减去搜索框与菜单内边距（约 48px）
+  const avail = (below ? spaceBelow : spaceAbove) - 48
+  langListMaxHeight.value = Math.max(80, Math.min(220, Math.floor(avail)))
 }
 
 async function copyCode() {
@@ -1822,14 +1839,14 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
       </button>
       <div ref="codeLangRef" class="code-lang-wrap">
         <button class="code-lang-btn" @click.stop="toggleLangMenu">{{ codeInfo.lang || 'text' }}</button>
-        <div v-if="langMenuOpen" class="lang-menu" @click.stop>
+        <div v-if="langMenuOpen" class="lang-menu" :class="{ below: langMenuBelow }" @click.stop>
           <input
             v-model="langSearch"
             class="lang-search"
             placeholder="搜索语言…"
             @keydown.esc.stop="closeLangMenu"
           />
-          <div class="lang-list">
+          <div class="lang-list" :style="{ maxHeight: langListMaxHeight + 'px' }">
             <button
               v-for="lang in filteredLangs"
               :key="lang"
@@ -2236,6 +2253,10 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
   border-radius: 6px;
   background: var(--bg);
   box-shadow: var(--shadow);
+}
+.lang-menu.below {
+  top: 26px;
+  bottom: auto;
 }
 .lang-search {
   width: 100%;
