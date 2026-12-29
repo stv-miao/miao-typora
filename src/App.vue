@@ -1062,6 +1062,7 @@ function onKeydown(event) {
     else if (helpVisible.value) helpVisible.value = false
     else if (findPanelVisible.value) closeFind()
     else if (ai.panelVisible.value) ai.panelVisible.value = false
+    else if (activeIndex.value >= 0 && blocks.value[activeIndex.value]?.type === 'hr') escapeBlock()
     return
   }
 
@@ -1072,6 +1073,20 @@ function onKeydown(event) {
   // 代码块语言搜索等），否则按 Ctrl+Z / Ctrl+B / Ctrl+1..6 会被全局处理器 preventDefault
   // 拿去操作背后的文档。只放行文档编辑器自己的输入控件。
   if (isForeignInput(event.target)) return
+
+  // 分隔线块没有文本输入控件：焦点不在块内时也允许 Delete / Backspace 删除、上下键切换块
+  if (!mod && !event.altKey && activeIndex.value >= 0 && blocks.value[activeIndex.value]?.type === 'hr') {
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      event.preventDefault()
+      backspaceEmpty(activeIndex.value)
+      return
+    }
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      moveFocus({ index: activeIndex.value, delta: event.key === 'ArrowUp' ? -1 : 1 })
+      return
+    }
+  }
 
   // 源码模式：编辑区是原生 textarea，撤销/重做、加粗、标题、段落、Shift+选择/删除等
   // 都应交给浏览器原生行为，否则会被全局处理器 preventDefault 后拿去操作已过期的 blocks。

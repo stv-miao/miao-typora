@@ -4,7 +4,7 @@ import {
   toEditableText, fromEditableText, parseCodeSource, parseFenceStart,
   suggestCodeLanguages, visibleOffsetToSource, stripMarkdownText,
   parseTable, serializeTable, createTableSource, parseTableText,
-  tableSourceFromData, tableCellFromOffset, renderDocumentHtml
+  tableSourceFromData, tableCellFromOffset, renderDocumentHtml, renderInlineText
 } from '../src/composables/useBlocks.js'
 
 describe('parseBlocks / serializeBlocks', () => {
@@ -271,5 +271,13 @@ describe('renderDocumentHtml 引用块', () => {
     expect(html).toContain('<p>前言</p>')
     expect(html).toContain('甲<br>')
     expect(html).toContain('<p>后记</p>')
+  })
+})
+
+describe('斜体渲染', () => {
+  it('中文与英文的 *斜体* 都渲染为 <em>', () => {
+    expect(renderInlineText('*斜体文字*')).toBe('<em>斜体文字</em>')
+    expect(renderInlineText('这是*斜体*文字')).toContain('<em>斜体</em>')
+    expect(renderDocumentHtml('*italic* 文本')).toContain('<p><em>italic</em> 文本</p>')
   })
 })

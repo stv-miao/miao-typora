@@ -411,7 +411,11 @@ function focus(caret = props.caret) {
       if (caret && typeof caret === 'object' && caret.table) focusCell(caret.ri, caret.ci, caret.offset)
       return
     }
-    if (isHr.value) return
+    if (isHr.value) {
+      // 分隔线没有文本输入控件，聚焦到块容器以接收 Delete / Esc / 方向键
+      rootEl.value?.querySelector('.hr-editor')?.focus({ preventScroll: true })
+      return
+    }
     if (isList.value) {
       const lines = listState.value || []
       let li = 0
@@ -687,6 +691,28 @@ function onKeydown(event) {
   if (event.key === 'Tab') {
     event.preventDefault()
     insertText('  ')
+  }
+}
+
+// 分隔线激活后没有 textarea，块容器自己处理按键：删除、退出编辑、上下切换块
+function onHrKeydown(event) {
+  const key = event.key
+  if (key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    emit('escape')
+    return
+  }
+  if (key === 'Delete' || key === 'Backspace') {
+    event.preventDefault()
+    event.stopPropagation()
+    emit('backspace-empty', props.index)
+    return
+  }
+  if (key === 'ArrowUp' || key === 'ArrowDown') {
+    event.preventDefault()
+    event.stopPropagation()
+    emit('move', { index: props.index, delta: key === 'ArrowUp' ? -1 : 1 })
   }
 }
 
@@ -1725,9 +1751,15 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
         <div class="fence-lang-tip">↑↓ 选择 · Enter 确认 · Esc 关闭</div>
       </div>
     </div>
-    <div v-else-if="isHr && active" class="hr-editor">
+    <div
+      v-else-if="isHr"
+      class="block-render markdown-body hr-editor"
+      :class="{ active }"
+      :tabindex="active ? -1 : null"
+      @keydown="onHrKeydown"
+    >
       <hr />
-      <span>分隔线（按 Esc 完成编辑）</span>
+      <span v-if="active" class="hr-hint">分隔线（Delete / Backspace 删除，Esc 完成编辑）</span>
     </div>
 
     <div v-else-if="isImage" class="image-block" :class="{ active }" @click="onImageClick">
@@ -1894,7 +1926,7 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
       </div>
     </div>
     <div
-      v-else-if="!active && !isImage"
+      v-else-if="!active && !isImage && !isHr"
       class="block-render markdown-body"
       :class="{ 'table-render': isTable }"
       v-html="renderedTable"
@@ -1994,16 +2026,29 @@ defineExpose({ insertFormat, insertText, focus, getTextarea: () => inputRef.valu
   color: var(--text-soft);
   border-radius: 0 5px 5px 0;
 }
+/* 分隔线激活前后共用同一套 DOM 与尺寸，只叠加绝对定位的提示，
+   点击切换编辑态时高度不变，不会把下方内容顶得上下位移 */
 .hr-editor {
-  margin: 30px 0;
-  padding: 0;
+  position: relative;
+  outline: none;
+}
+.hr-editor.active hr {
+  background: var(--accent);
+}
+.hr-hint {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translate(-50%, -50%);
+  padding: 1px 8px;
+  border-radius: 4px;
+  background: var(--bg);
   color: var(--text-soft);
   font-size: 11px;
-}
-.hr-editor hr {
-  margin: 0 0 4px;
-  border: 0;
-  border-top: 1px solid var(--accent);
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
 }
 .image-block {
   padding: 4px 0;

@@ -16,7 +16,9 @@
     sans-serif;
   color: var(--text);
   background: var(--bg);
-  font-synthesis: none;
+  /* 只允许合成斜体：中文系统字体（微软雅黑 / 苹方）没有斜体字面，
+     设为 none 会让 <em> 完全不倾斜，斜体看起来「没有效果」 */
+  font-synthesis: style;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
 }

@@ -1669,7 +1669,16 @@ ${titleHtml}${renderDocumentHtml(content.value)}
   }
 
   function backspaceEmpty(index) {
-    if (blocks.value.length <= 1) return
+    const block = blocks.value[index]
+    if (!block) return
+    if (blocks.value.length <= 1) {
+      // 唯一块（如单个分隔线）被删除时换成一个空段落，保留可输入的编辑位
+      if (block.type === 'paragraph' && !block.source) return
+      blocks.value.splice(0, 1, makeBlock('paragraph', ''))
+      syncContent()
+      activateBlock(0, 'start')
+      return
+    }
     const previous = blocks.value[index - 1]
     blocks.value.splice(index, 1)
     syncContent()
